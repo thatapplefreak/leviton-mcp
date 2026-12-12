@@ -1,0 +1,37 @@
+# systemd user unit for the recorder: `leviton-mcp --transport record`. NOT YET RUN: this
+# example was written with step 3 and has never been installed or started.
+#
+# It keeps the live connection to My Leviton open and records the history, serving no tools
+# and opening no listener. Use it when the HTTP service is not running; if both run, the
+# recorder lock lets only one of them record (whichever took it first), and the other
+# reads the files.
+#
+# Install it as a symlink, so edits here take effect without copying:
+#   systemctl --user link ~/code/leviton-mcp/deploy/leviton-mcp-recorder.service
+#   systemctl --user enable --now leviton-mcp-recorder
+# Logs: journalctl --user -u leviton-mcp-recorder -f
+[Unit]
+Description=leviton-mcp recorder: history of device changes (no listener, no tools)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/code/leviton-mcp
+# The same settings file as the HTTP service; the recorder needs none of its values, so
+# the file is optional here.
+EnvironmentFile=-%h/.config/leviton-mcp/server.env
+# `op` must be on PATH: the sign-in secrets are 1Password references resolved when needed.
+Environment=PATH=/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/code/leviton-mcp/.venv/bin/leviton-mcp --transport record
+# SIGTERM stops it cleanly: the connection is closed, the window ended, the lock released.
+KillSignal=SIGTERM
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=15
+# Exit status 2 means a configuration error. Restarting would not fix that.
+RestartPreventExitStatus=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

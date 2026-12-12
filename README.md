@@ -9,6 +9,10 @@ sibling `subaru-mcp`.
 
 - **Commands for lights, fans and appliances.** Turn on and off, set a light's
   brightness, set a fan's speed. No tool can switch a circuit or touch a panel.
+- **History and occupancy.** The HTTP service (or the recorder) stays connected to
+  the cloud and records each change it sees, and says when it was not watching.
+  Assistants can read which rooms are occupied. **Not yet run against the real
+  service**: tested against made-up data only.
 - **Results say what the cloud accepted.** A command returns as soon as the cloud
   answers, and reports what the cloud accepted and now records, never that a device
   changed: nothing the cloud sends shows that.
@@ -27,14 +31,13 @@ sibling `subaru-mcp`.
 
 ## Status
 
-Build step 2 of 4: **commands** for lights, fans and appliances, on top of step 1's
-reads. The always-on connection (history and occupancy) and circuit switching come
-later.
+Build step 3 of 4: **the always-on connection** (history and occupancy), on top of
+step 1's reads and step 2's commands. Circuit switching comes later.
 
 | | |
 |---|---|
 | Run live | Every read tool, over stdio, against one real account. The commands, on 2026-12-12, against one dimmable light and one fan, through the research script with its guards: first the step 2 code, which still waited for each device's own message, then the current code, which reports cloud acceptance only ([issue #5](../../issues/5); see the [live checks](#live-checks) below). |
-| Not yet run live | `set_device_kind`. |
+| Not yet run live | **The always-on connection, the recorder (`--transport record`), `history` and `occupancy`** ([issue #7](../../issues/7)): they have been tested against made-up data and a fake connection only, and have never connected to the real service. `set_device_kind`. |
 | Not yet | HTTP mode against real clients. Two-factor sign-in (the server stops with an error). |
 
 An account with more than one home is refused: no tool takes or returns a brand ID.
@@ -97,6 +100,25 @@ the server after changing the rate in the My Leviton app.
 `.mcp.json` registers the stdio server as `leviton` for Claude Code: start Claude
 Code in this directory and approve the server. Any MCP client that launches a
 command can run `uv run leviton-mcp` the same way.
+
+### Record the history (record mode)
+
+> **Not yet run.** Nothing here has been run against the real service, and the
+> systemd example has never been installed or started.
+
+History is recorded only by a long-running process: the HTTP service, or this mode,
+which keeps the live connection and records the history but serves no tools and
+opens no listener. It needs only the sign-in secrets above.
+
+```sh
+uv run leviton-mcp --transport record     # Ctrl-C or SIGTERM stops it cleanly
+```
+
+[`deploy/leviton-mcp-recorder.service`](deploy/leviton-mcp-recorder.service) is a
+systemd user unit for it (not yet run). Only one process records at a time: if the
+HTTP service and the recorder both run, whichever started first records and the other
+reads the files, and takes over within a minute if the first stops. A configuration
+error exits with status 2, as in the other modes.
 
 ### Use it remotely (HTTP mode)
 
@@ -163,7 +185,7 @@ Steps:
 
 ## Tools
 
-Five tools read (annotated read-only) and five change things. Device, room, panel
+Seven tools read (annotated read-only) and five change things. Device, room, panel
 and circuit names must match the lists exactly, case ignored. On a mismatch the
 error lists the real names and nothing is substituted.
 
@@ -178,6 +200,8 @@ error lists the real names and nothing is substituted.
 | `set_brightness` | Set a `brightness` from 1 to 100 on a dimmable light or the lights of a target. A value outside a light's own range is set to the nearest allowed value, and the result says what was set. A light that is off is turned on. Lights that cannot dim are skipped (refused when named). |
 | `set_speed` | Set a fan, or the fans of a target, to `low`, `medium`, `high` or `max`. A fan that is off is turned on at that speed. |
 | `set_device_kind` | Set a device's kind override, or remove it with `no_override` (see [Kinds](#kinds)). |
+| `history` | The changes this machine recorded, newest first: on, off, a new brightness or speed, a room becoming occupied or empty, with where each came from. Filters: one `device`, a `room`, a `kind`, `changes` (`all`, `state`, `occupancy`), `since` and `until` (ISO 8601; without an offset, the home's local time; default the last 24 hours), `limit` (1 to 500, default 50). Also the monitoring windows and the gaps for the period. Reads files on this machine only, never the cloud (see [History and occupancy](#history-and-occupancy)). |
+| `occupancy` | Each device that reports occupancy, by room: `occupied` or `empty` as the cloud last recorded it, its online flag, and `since` when the history shows it. Optional `room`. Says so when no device reports occupancy. |
 
 State is what the cloud last recorded. Circuits that are not metered have no
 figures, and the tools say so rather than estimate. Errors look like
@@ -249,6 +273,69 @@ server, where a command on many devices counts once. The 31st is refused with
 `COMMAND_LIMIT`, sends nothing and says when the next can go. There is no daily cap
 and no cooldown, and a restart clears it.
 
+## History and occupancy
+
+> **Not yet run against the real service.** Everything in this section was built and
+> tested against made-up data and a fake live connection only. The live checks it
+> depends on are listed under [Live checks](#live-checks).
+
+**What is recorded.** A *change* is one moment a device's state became different: on,
+off, a new brightness, a new speed, or its room becoming occupied or empty (for the
+devices that report occupancy). Signal strength, online and offline, and the cloud's
+change reasons are not recorded. Repeats and housekeeping messages record nothing.
+
+**Where a change came from.** Each change has a `source`, and `via` when it was seen
+live:
+
+| `source` | `via` | |
+|---|---|---|
+| `this_server` | `cloud_client` | This server (any of its processes, stdio included) asked the cloud for it moments before (a command request sent at most 10 s before, showing the requested value). It is what the cloud recorded, not proof the device acted. |
+| `elsewhere` | `cloud_client` | Another cloud client asked the cloud for it: the brand's app, another service, possibly a schedule. |
+| `elsewhere` | `no_cloud_client` | Reported without a cloud client, as changes made at the device look. Whether schedules look like this too is not known. |
+| `unknown` | | Not seen live: found when the connection was made again (`found: at_reconnect`) or in the hourly read (`found: in_read`), with `between` instead of a time. |
+
+To tell this server's commands apart, every command request is noted just before it
+is sent in a short-lived private journal (`sent-commands.jsonl`: time, the device's
+key and the requested value, kept 10 minutes). A journal that cannot be written never
+changes a command.
+
+**Monitoring windows and gaps.** A monitoring window starts when the connection is
+ready and the home has been read, and ends at the last message received on that
+connection. `history` lists the windows and the gaps for the period asked about, and
+says `monitored`: `all`, `part` or `none`. Changes during a gap are missing, and the
+result says so. When a device's state differs at reconnect from what was last
+recorded, that change is listed with `between` the two windows. Every hour the home
+is read again: new devices are picked up, and a state that differs from what the
+connection showed (with no message for that device in 5 minutes) is recorded as found
+in a read, and the connection is renewed.
+
+**Which process records.** The HTTP service and the record mode record; a stdio
+process never does and never opens a live connection. A lock file lets only one
+process record at a time; another retries every minute. A process that is not
+recording reads the same files read-only and reports `recorder`: `another_process`
+(and whether it is monitoring now) or `none`. So on a machine where neither the HTTP
+service nor the recorder runs, `history` says nothing has been recorded.
+
+**Files**, all in `~/.local/state/leviton-mcp/`, mode `0600`, never in the repo and
+never logged:
+
+| File | |
+|---|---|
+| `history.jsonl` | The changes and the window starts and ends. Device changes are kept 90 days, occupancy changes 7 days; older ones are removed at start-up and every hour, and never shown. A damaged line is skipped and counted (`unreadable_lines`). |
+| `monitoring-status.json` | What the recorder is doing now, and the last time the connection was known to work. After a crash, the open window is ended there. |
+| `recorder.lock` | Held by the recording process. |
+| `sent-commands.jsonl` | The command journal above. |
+
+A history, status or lock file others can read is refused (`CONFIG_INVALID`, and
+nothing is recorded) until it is made private. If the history cannot be written, the
+window ends, recording stops, and it resumes by itself once the file is writable.
+
+**Occupancy.** `occupancy` reads the cloud fresh, like `list_devices`. It gives
+`since` only when the history shows the latest change to that occupancy and the server
+has been monitoring without a gap since. Occupancy has so far only been seen reported
+together with an on or off change, so a room becoming occupied while its light is
+already on may not be recorded.
+
 ## Kinds
 
 Every device has one kind: `light`, `fan`, `appliance` or `open_flame_appliance`.
@@ -305,8 +392,21 @@ its formatting is not kept.
   device (`/IotSwitches/<number>`, no query) with exactly one of `{"power": "ON"}`, `{"power": "OFF"}` or
   `{"brightness": n}` with n a whole number from 1 to 100. Nothing can reach a panel,
   breaker or circuit, and panels are never put into live mode. No PUT, no DELETE.
-- The server opens no websocket at all: nothing in it can, until the always-on
-  connection of step 3 is designed.
+- The live connection (a websocket) is opened only by the recording process (the HTTP
+  service or the record mode), never by stdio, and only to
+  `wss://socket.cloud.leviton.com`. A guard lets through only the two confirmed
+  messages: the sign-in, once and first, and after "ready" a subscription to one
+  device of the latest home read, at most once per connection. No unsubscribe, no
+  other model (nothing about panels, breakers or circuits), no answers to anything
+  the service sends, and no client pings: the library's automatic ping is off. A
+  message the guard refuses is not sent, and the connection is closed. Commands never
+  use the live connection.
+- Every wait on the live connection is bounded: 60 s for a home read, 15 s to open,
+  15 s to "ready", 90 s of silence, 2 s to close. Reconnects back off 5 s, 30 s,
+  2 min, 5 min, then every 15 min, and start over only after a connection stayed
+  ready for 10 minutes; two attempts are never within 5 s. A renewed token reconnects
+  at once, at most once in 10 minutes. A refused sign-in on the socket keeps the token
+  and backs off. Not yet run against the real service.
 - Nothing is resent: no request goes twice to a device, and no command is repeated
   by the server. Commands are limited by the cap above.
 - Tool results are built from brand-neutral fields only, and a scrubber drops
@@ -315,7 +415,11 @@ its formatting is not kept.
 - The password, email, token (also in energy request URLs) and GitHub client
   secret are scrubbed from every log line and result. The HTTP libraries' loggers
   are held at WARNING because they log full URLs; so is the websocket library's,
-  which is installed with FastMCP though this server does not use it.
+  because the live connection's sign-in carries the token. The recorder logs counts,
+  reason words, delays and close codes only: never a message, a name, a key or the
+  cloud client marker.
+- The history holds device and room names and when rooms were occupied: private files
+  only, never logged.
 - Library exception text is never forwarded. Clients get a fixed message per code.
 - Each tool call and its outcome is logged without arguments. A command's outcome
   line adds how many devices had each outcome, never names.
@@ -327,6 +431,7 @@ its formatting is not kept.
 ```sh
 uv run leviton-mcp                     # stdio
 uv run leviton-mcp --transport http    # loopback HTTP; needs the settings above
+uv run leviton-mcp --transport record  # the recorder only (not yet run)
 uv run pytest        # mocks only; a fixture blocks real network connections
 uv run ruff check . && uv run ruff format --check .
 ```
@@ -339,7 +444,16 @@ A fixture replaces socket connections, host name lookups and the websocket libra
 connect functions for every test: each attempt fails at once and is recorded, and
 any recorded attempt fails the test at teardown, so one the code swallows is still
 caught. A connect function imported before the fixture runs is not replaced, but it
-cannot reach a host without a lookup or a socket, which are. Never put a real
+cannot reach a host without a lookup or a socket, which are.
+
+The live connection is tested through a fake one (`tests/live.py`), handed to the
+brand as its socket opener and scriptable per connection (ready, refused, never ready,
+late, drops, silence, any message). It records a problem for any frame outside the
+confirmed protocol (another URL, a first frame other than the sign-in with the cached
+login, a second sign-in, a subscription before "ready", to another model, with extra
+keys, an id not in the home or a repeat, `unsubscribe`, any other frame, a client
+ping), which fails the test at teardown. The injectable clock and an injected sleep
+drive windows, retention and the backoff without waiting. Never put a real
 device, room, panel or circuit name, an ID, a reading, a login or a token in an
 issue, a pull request or a test.
 
@@ -383,6 +497,26 @@ stays in the git-ignored `research/samples/`):
 - The research script restored both devices. The fan needed its second restore pass:
   the read straight after the first pass showed a value other than the one just sent
   (cause not established).
+
+**For step 3, the always-on connection** ([issue #7](../../issues/7)). None of these
+has been run, and the connection itself has never been opened to the real service.
+Each is read-only for the server; those marked *owner* need someone in the home:
+
+- L1: leave the recorder connected for a day: how often keepalives arrive, and whether
+  the service closes idle connections (the silence limit is 90 s).
+- L2 (owner): does a change from the brand's app, and one from a schedule, carry the
+  cloud client marker?
+- L3 (owner): is the marker's value the same for this server's commands and the
+  brand's app on the same account?
+- L4: renew the token while a connection is open: does it keep delivering, get closed,
+  or go quiet?
+- L5: the change reason values against known causes (not interpreted in code).
+- L6 (owner): is occupancy ever sent without an on or off change?
+- L7: does the cloud's occupancy record follow the pushed value within seconds?
+- L8 (owner): a wall-control press, observed: recorded `elsewhere`/`no_cloud_client`?
+- L9: do "not ready", "challenge" or "deleted" ever arrive on a long-lived connection?
+- L10: one day of recording in HTTP mode: windows, reconnect reasons, reconciliation
+  findings, file sizes.
 
 **Still to do** (each needs the owner; not needed before the current commands are
 used):
