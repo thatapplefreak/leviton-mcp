@@ -19,7 +19,8 @@ What it does:
 1. Refuses to start, sending nothing, if <new folder> is not a new folder inside
    research/samples/ (git-ignored: the log holds real names and IDs), if a name does
    not match exactly one device in its room (exact, case kept), if the light is not a
-   dimmable light by its icon or the fan is not a fan, or if either device's power and
+   dimmable light by the server's kind rule without kind overrides (a light icon, or
+   a generic icon such as "dimmer") or the fan is not a fan, or if either device's power and
    brightness cannot be read.
 2. Saves both devices' original power and brightness in <new folder>/original.json.
 3. Runs the calls through the server (built as ``leviton_mcp.server.main`` builds it,
@@ -396,10 +397,13 @@ async def resolve(brand: Any, harness: Harness, raw: httpx2.AsyncClient, token: 
         (device,) = matches
         if target.is_fan and (device.kind != "fan" or device.control != "fan_speeds"):
             raise Stop("the fan is not a fan")
-        if not target.is_fan and (
-            device.kind != "light" or not device.kind_from_icon or device.control != "dimmer"
-        ):
-            raise Stop("the light is not a dimmable light by its icon")
+        # device.kind is the server's own kind rule without kind overrides: a specific
+        # light icon, or the default rule for a generic icon such as "dimmer".
+        if not target.is_fan and (device.kind != "light" or device.control != "dimmer"):
+            dimmable = "dimmable" if device.control == "dimmer" else "not dimmable"
+            raise Stop(
+                f"the light is not a dimmable light: its kind is {device.kind}, {dimmable}"
+            )
         target.switch_id = device.key
     if harness.targets[0].switch_id == harness.targets[1].switch_id:
         raise Stop("the light and the fan are the same device")

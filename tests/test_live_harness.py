@@ -145,7 +145,7 @@ async def test_it_refuses_to_start_in_a_folder_that_exists(cloud, harness, tmp_p
         (lambda cloud: cloud.switch(FAN).update(residentialRoomId=11), "Den Fan"),  # a fan
         (lambda cloud: cloud.switch(LAMP).update(customType="plugin"), "Study Lamp"),  # appliance
         (lambda cloud: cloud.switch(LAMP).update(customType="fireplace"), "Study Lamp"),
-        (lambda cloud: cloud.switch(LAMP).update(customType="dimmer"), "Study Lamp"),  # no icon
+        (lambda cloud: cloud.switch(LAMP).update(customType="exhaust-fan"), "Study Lamp"),
         (lambda cloud: cloud.switch(LAMP).update(model="D215S", canSetLevel=False),
          "Study Lamp"),  # cannot dim
         (lambda cloud: cloud.switch(FAN).update(customType="exhaust-fan", model="D215S",
@@ -479,3 +479,32 @@ def test_two_signals_in_a_row_during_a_restore():
         [IN_LIGHT_RESTORE], [("SLOW 201", signal.SIGTERM), ("SLOW 201", signal.SIGINT)]
     )
     check_restored(status, lines, errors, 0)
+
+
+@pytest.mark.parametrize("icon", ["dimmer", "table-lamp", "pendant", None])
+async def test_a_dimmable_light_by_the_kind_rule_is_accepted_as_the_light(cloud, harness, icon):
+    """A generic icon such as "dimmer" gives a light by the default rule."""
+    cloud.switch(LAMP)["customType"] = icon
+    status, lines = await harness([["turn_off", {"device": "Study Lamp"}]])
+    assert status == 0 and restored_lines(lines) == ALL_RESTORED
+
+
+@pytest.mark.parametrize(
+    ("change", "light", "found"),
+    [
+        (lambda cloud: cloud.switch(LAMP).update(customType="fireplace"), "Study Lamp",
+         "its kind is open_flame_appliance, dimmable"),
+        (lambda cloud: cloud.switch(LAMP).update(customType="exhaust-fan"), "Study Lamp",
+         "its kind is appliance, dimmable"),
+        (lambda cloud: cloud.switch(FAN).update(residentialRoomId=11), "Den Fan",
+         "its kind is fan, not dimmable"),
+        (lambda cloud: cloud.switch(LAMP).update(model="D215S", canSetLevel=False),
+         "Study Lamp", "its kind is light, not dimmable"),
+    ],
+)  # fmt: skip
+async def test_the_refusal_says_what_the_light_is(cloud, harness, change, light, found):
+    change(cloud)
+    status, lines = await harness([["list_devices", {}]], light=light)
+    assert status == 1
+    assert lines[-1] == f"NOT STARTED: the light is not a dimmable light: {found}"
+    assert cloud.patches() == []
