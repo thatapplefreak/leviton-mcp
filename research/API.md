@@ -52,11 +52,28 @@ Control: `PATCH /IotSwitches/{id}` with a partial body.
 - ⚠️ ✅ The cloud does **not** validate or clamp `brightness`. A fan accepted 60 (between speeds) and 10 (below its
   `minLevel` of 25) and stored them verbatim. A client must snap fan speeds to 25/50/75/100 and keep dimmers within
   `minLevel`..`maxLevel` itself. What the hardware does with an odd value was not observed.
+- ✅ (2026-12-12, one D26HD dimmer and one D24SF fan) **A `brightness` request to a switch that is off turns it on in
+  the cloud**: the PATCH reply and the cloud's echo carry `power: "ON"` with the new `brightness`, and the record reads on
+  at the new value. A dimmer and a fan both did this. So "set a brightness or speed, then turn on" needs only the first
+  request; the second is a same-state request. Nothing in the data showed the switch on at its old brightness first.
+  Corollary: a client cannot store a new brightness on a switch that is off without turning it on.
+- ✅ `brightness` at a dimmer's `minLevel` and at its `maxLevel` was accepted and stored, and the device reported back
+  after each. What the light looked like was not observed (no one watched).
+- ✅ A request matching the current state (`ON` to a switch already on, `OFF` to one off, the same `brightness`) answers
+  200 and is echoed; `lastUpdated` moves; `prevLastUpdated` does not. No device report followed (0 of 6).
+- ✅ A PATCH with an invalid token answers HTTP 401 with JSON `{"error": {"statusCode": 401, "name": "Error",
+  "message": "Authorization Required", "code": "AUTHORIZATION_REQUIRED"}}`. The switch's record did not change at all
+  (`lastUpdated` included) and no notification was sent.
+- ✅ No rate limit was hit: 10 brightness PATCHes to one switch, each preceded by a GET of that switch (20 requests),
+  in about 4 s all answered 200 (2026-12-12). Higher rates were not tried.
+- ✅ The cloud has passing failures: for a minute or two on 2026-12-12, `GET /IotSwitches/{id}` sometimes answered 502
+  with an HTML body, one PATCH took 2.7 s, and one websocket sent "not ready" but no "ready" within 5 s. Retried GETs
+  worked a few seconds later.
 - `{"identify": 3}` blinks the device (untested)
 
-✅ The response is HTTP 200 with the whole updated switch object, returned in about 0.1 s. That is the cloud accepting the
-command; the device's own confirmation arrives about a second later as a websocket notification (see below), and
-`lastUpdated` moves again when it does.
+✅ The response is HTTP 200 with the whole updated switch object, usually in 0.1 to 0.4 s. That is the cloud accepting
+the command. The device's report, when it comes, arrives about 1.2 to 2.7 s after the request as a websocket
+notification (see below), and `lastUpdated` moves again when it does. `lastUpdated` in the REST record is whole seconds.
 
 ✅ Read fields: `id, name, model, serial, mac, localIP, connected, power ("ON"/"OFF"), brightness, minLevel, maxLevel,
 canSetLevel, customType, residentialRoomId, residenceId, rssi, version, lastUpdated`.
@@ -195,21 +212,48 @@ The per-device `energyConsumptionFor*` endpoints were not needed and remain unex
   transport, `wss://my.leviton.com/socket/websocket`, speaks the same unframed JSON protocol and behaved identically.
 - On open, send `{"token": <the whole login response object>}`.
 - Server replies `{"type":"status","status":"not ready","connectionId":…}` then `{"type":"status","status":"ready",…}`.
+- ✅ With an invalid token it replies `{"type":"status","status":"not ready",…}` then
+  `{"type":"status","status":"unauthorized",…}` and closes the socket (code 1008, reason `Unauthorized: Invalid token`),
+  all within about 50 ms. "Ready" is never sent.
 - Subscribe: `{"type":"subscribe","subscription":{"modelName":"IotSwitch","modelId":123}}` (`unsubscribe` likewise).
   Model names: `IotSwitch`, `IotWhem`, `ResidentialBreaker`, `IotCt`. No acknowledgement is sent.
+- ✅ A subscription takes effect at once: with the PATCH sent 0 to 250 ms after the subscribe message, on a new
+  connection each time, the cloud's echo arrived 4 times out of 4. A pause after subscribing is not needed for the
+  echo. (None of those 4 commands got a device report either way, so its effect on the report is not measured.)
 - Server sends `{"type":"keepalive"}` periodically.
 - ✅ Updates: `{"type":"notification","notification":{"event":"saved","modelName","modelId","data":{…}}}`
   (`event` can also be `deleted` per the app's code).
-- ✅ One command produces two notifications for the switch:
-  1. immediately, the cloud's echo: `data` has the changed field (`power` or `brightness`), `client_id`, `lastUpdated`, `prevLastUpdated`
-  2. about 1 s later, the device's report: `data` has `rssi`, sometimes `chgReason`, a newer `lastUpdated`, and no `power`/`brightness`.
-     It is not sent every time (missing for about a third of commands in testing), so it cannot be used as a delivery receipt.
+- ✅ One command produces up to two notifications for the switch:
+  1. the cloud's echo, usually 0.1 to 0.4 s after the request: `data` has the requested field (`power` or `brightness`;
+     both when a brightness request turned the switch on), `client_id`, `id` and `lastUpdated`, plus `prevLastUpdated`
+     when `power` changed.
+  2. sometimes, about 1.2 to 2.7 s after the request, the device's report: `data` has `rssi` and a newer `lastUpdated`,
+     occasionally `chgReason` (only the value 3 was seen), and never `power`, `brightness` or `client_id`.
+- ✅ Measured on 2026-12-12 (one dimmer, one fan; 41 commands with a listener, each watched for 6 to 8 s, plus a burst of
+  10), with every message captured in full and a before/after diff of the whole REST record:
+  - Every echo carried `client_id`; no device report did (97 and 38 messages, counting each listener's copy). Every accepted request was echoed, but
+    once the echo came 1.5 s late, after the device's report.
+  - The device's report came for 17 of 41 commands (41%): 7 of 23 on the dimmer, 10 of 18 on the fan, 0 of 6
+    same-state requests, 0 of 4 sent straight after subscribing, and 0 of the 10 in a burst.
+  - **It came exactly when the record's `rssi` changed**: in all 36 commands checked with a REST diff, a report arrived
+    if and only if `rssi` before and after differed. One dimmer kept the same `rssi` for six commands in a row and
+    sent nothing for any of them. So the report looks like a list of the device's fields that changed, with `power` and
+    `brightness` already set by the cloud; when only those changed, nothing is left to send.
+  - The REST diff after a command showed only `power`, `brightness`, `lastUpdated`, `prevLastUpdated` and `rssi`
+    changing. `lastUpdated` is the echo's time (whole seconds) unless the device reported, then the report's time.
+  - **No signal was found that appears for every command the device applied and would not appear for one it did not.**
+    Everything that appears every time (the 200, the echo, `lastUpdated`, the stored `power`/`brightness`) is written
+    by the cloud when it accepts the request. The one device-side signal, the report, follows `rssi` changes. A
+    missing report therefore says nothing about whether the command worked; the physical result was not observed.
 - Every notification's `data` also repeats housekeeping fields (`timeZoneName`, `dstStart`, `dstEnd`, `lat`, `long`,
   `canSetLevel`, …), so only treat `power`, `brightness`, `connected`, `motionOccupied` and similar as real changes.
 
 ## Still open (each needs a write, so needs the owner's go-ahead)
 
-- What a fan or dimmer physically does when given an out-of-range or in-between `brightness`.
+- What a fan or dimmer physically does when given an out-of-range or in-between `brightness`, and whether a light that
+  is off really comes on at the new brightness with no flash (the data cannot show it; someone must watch).
 - What a notification looks like when someone presses the physical switch (expected: `power` plus a `chgReason`).
+  Needs a person at the switch.
+- How quickly `connected` follows a switch going offline and back. Needs a device to take offline.
 - Live power: how quickly and at what threshold the hub reports a change at `bandwidth: 0`, and what live mode adds.
 - Two-factor login flow.
