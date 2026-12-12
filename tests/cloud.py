@@ -261,6 +261,7 @@ class FakeCloud:
     login_replies: list[tuple[int, Any]] = field(default_factory=list)
     valid_tokens: set[str] = field(default_factory=lambda: {TOKEN, FRESH_TOKEN})
     accept_new_tokens: bool = True  # a token from a successful login is accepted
+    refuse_token_for: set[str] = field(default_factory=set)  # paths holding these: 401
     overrides: dict[tuple[str, str], tuple[int, Any]] = field(default_factory=dict)
     sent: list[Sent] = field(default_factory=list)
     fail: Any = None  # an httpx2 exception class to raise instead of answering
@@ -309,7 +310,7 @@ class FakeCloud:
 
         token = query.get("access_token") if "EnergyConsumption" in path else None
         token = token or request.headers.get("authorization")
-        if token not in self.valid_tokens:
+        if token not in self.valid_tokens or any(p in path for p in self.refuse_token_for):
             rejected = {"error": {"statusCode": 401, "code": "AUTHORIZATION_REQUIRED"}}
             return httpx2.Response(401, json=rejected)
         return self.answer(path, query)

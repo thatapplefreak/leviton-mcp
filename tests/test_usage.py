@@ -87,9 +87,10 @@ async def test_the_day_view_stops_at_the_current_hour(client):
     assert result["time_zone"] == TIME_ZONE
 
 
-async def test_whole_home_scope_reads_the_top_level_totals(client):
+async def test_the_whole_home_reads_the_top_level_totals(client):
     result = await data(client, "usage", view="7_days")
-    assert result["scope"] == {"covers": "whole_home"}
+    assert result["covers"] == "whole_home"
+    assert "panel" not in result and "circuit" not in result and "scope" not in result
     assert [r["start"] for r in result["rows"]] == days_before(7)
     assert result["rows"][0] == {"start": "2026-03-03", "kwh": 10.0, "cost": 1.6}
     assert result["total_kwh"] == 70.0
@@ -97,21 +98,23 @@ async def test_whole_home_scope_reads_the_top_level_totals(client):
     assert result["rate_per_kwh"] == RATE
 
 
-async def test_panel_scope_reads_that_panels_totals(client):
+async def test_a_panel_reads_that_panels_totals(client):
     result = await data(client, "usage", view="30_days", panel="barn panel")
-    assert result["scope"] == {"covers": "panel", "panel": "Barn Panel"}
+    assert (result["covers"], result["panel"]) == ("panel", "Barn Panel")
+    assert "circuit" not in result and "scope" not in result
     assert len(result["rows"]) == 30
     assert result["rows"][0] == {"start": days_before(30)[0], "kwh": 2.4, "cost": 0.38}
     assert result["total_kwh"] == 72.0
 
 
-async def test_circuit_scope_reads_the_breaker_by_position(client):
+async def test_a_circuit_reads_the_breaker_by_position(client):
     result = await data(client, "usage", view="12_months", circuit="Water Heater")
-    assert result["scope"] == {
-        "covers": "circuit",
-        "panel": "House Panel",
-        "circuit": "Water Heater",
-    }
+    assert (result["covers"], result["panel"], result["circuit"]) == (
+        "circuit",
+        "House Panel",
+        "Water Heater",
+    )
+    assert "scope" not in result
     assert [r["start"] for r in result["rows"]] == MONTHS
     assert result["rows"][0] == {"start": "2025-04-01", "kwh": 30.0, "cost": 4.0}
     assert result["total_kwh"] == 360.0 and result["total_cost"] == 48.0
@@ -145,7 +148,7 @@ async def test_a_duplicate_circuit_name_is_ambiguous_until_the_panel_is_named(cl
     assert code_of(text) == "AMBIGUOUS_NAME"
     assert "House Panel" in text and "Barn Panel" in text
     result = await data(client, "usage", view="7_days", panel="Barn Panel", circuit="water heater")
-    assert result["scope"]["panel"] == "Barn Panel"
+    assert result["panel"] == "Barn Panel"
     assert result["rows"][0]["kwh"] == 2.0  # Barn position 2
 
 
@@ -177,7 +180,8 @@ async def test_an_empty_or_501_answer_is_no_data(cloud, client, answer):
 
 async def test_a_circuit_missing_from_the_answer_is_no_data(cloud, client):
     del cloud.energy["Week"][1][HOUSE_HUB]["residentialBreakers"]["3"]
-    assert code_of(await error(client, "usage", view="7_days", circuit="Water Heater")) == "NO_DATA"
+    text = await error(client, "usage", view="7_days", circuit="Water Heater")
+    assert text == "[NO_DATA] There are no usage figures for that panel or circuit."
 
 
 async def test_an_answer_the_server_does_not_understand(cloud, client):

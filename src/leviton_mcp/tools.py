@@ -162,19 +162,19 @@ class Reads:
 
     async def usage(self, view: View, panel: str | None, circuit: str | None) -> dict[str, Any]:
         panel, circuit = _required_name(panel, "panel"), _required_name(circuit, "circuit")
-        scope: dict[str, Any] = {"covers": "whole_home"}
+        covers: dict[str, Any] = {"covers": "whole_home"}
         key = None
         if panel is not None or circuit is not None:
             chosen_panel, chosen_circuit = _resolve(await self._panels(), panel, circuit)
             if chosen_circuit is not None:
-                scope = {
+                covers = {
                     "covers": "circuit",
                     "panel": chosen_panel.name,
                     "circuit": chosen_circuit.name,
                 }
                 key = ("circuit", chosen_circuit.key)
             else:
-                scope = {"covers": "panel", "panel": chosen_panel.name}
+                covers = {"covers": "panel", "panel": chosen_panel.name}
                 key = ("panel", chosen_panel.key)
         usage = await self._brand.read_usage(view)
         if key is None:
@@ -182,10 +182,12 @@ class Reads:
         else:
             source = usage.circuits if key[0] == "circuit" else usage.panels
             if key[1] not in source:
-                raise HomeError(errors.NO_DATA, "There are no usage figures for that scope.")
+                raise HomeError(
+                    errors.NO_DATA, "There are no usage figures for that panel or circuit."
+                )
             rows = source[key[1]]
         result: dict[str, Any] = {
-            "scope": scope,
+            **covers,
             "view": {"name": view, "description": VIEW_DESCRIPTIONS[view]},
             "time_zone": usage.time_zone,
             "rate_per_kwh": usage.rate,

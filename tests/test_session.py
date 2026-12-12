@@ -131,6 +131,34 @@ async def test_a_second_rejection_is_an_auth_failure_and_pauses_sign_in(cloud, c
     assert len(cloud.logins()) == 2
 
 
+async def test_a_rejected_fresh_token_is_kept_for_the_requests_it_works_for(
+    settings, cloud, client, clock
+):
+    """#2: one request the token is refused for must not stop every other tool."""
+    cloud.refuse_token_for = {"iotWhems"}
+    cloud.login_replies = [(200, FRESH)]
+    text = await error(client, "list_panels")
+    assert code_of(text) == "AUTH_FAILURE" and "15 minutes" in text
+    assert "clears by itself" in text
+    assert len(cloud.logins()) == 1
+    assert cached(settings)["id"] == FRESH_TOKEN  # kept in the cache too
+    await data(client, "list_devices")  # the fresh token works for this
+    clock.now = NOW + timedelta(minutes=14)
+    text = await error(client, "list_panels")
+    assert code_of(text) == "AUTH_FAILURE" and "paused for 15 minutes" in text
+    await data(client, "what_is_on")
+    assert len(cloud.logins()) == 1  # no sign-in during the pause
+    assert cached(settings)["id"] == FRESH_TOKEN
+    reads = [s.headers["authorization"] for s in cloud.reads()]
+    assert reads[-1] == FRESH_TOKEN
+    clock.now = NOW + timedelta(minutes=15)
+    cloud.refuse_token_for = set()
+    cloud.valid_tokens = {TOKEN}  # the kept token has died meanwhile
+    cloud.login_replies = [(200, login_response(TOKEN, created="2026-03-10T21:35:00.000Z"))]
+    await data(client, "list_panels")  # after the pause, a 401 signs in again
+    assert len(cloud.logins()) == 2
+
+
 def without_cache(settings, cloud, status, payload=None):
     settings.token_path.unlink()
     cloud.login_replies = [(status, payload or {"error": {"statusCode": status}})]

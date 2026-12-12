@@ -7,10 +7,13 @@
   rejected. A cache that cannot be parsed is ignored and replaced at the next sign-in.
 - A read answered 401 means the token was rejected: the cache is deleted, the server
   signs in once and retries that read once.
+- If that retry is rejected too, the fresh token is kept (in memory and in the cache)
+  and sign-in pauses for 15 minutes. During the pause a read answered 401 fails on
+  its own, without a sign-in and without discarding the token, so the requests the
+  token works for keep working.
 - A rejected password, a two-factor request or a locked account stops all further
   sign-in until the server restarts: each attempt could lock the account or make
-  Leviton send the owner another code. A rate limit, or a fresh token that is
-  rejected at once, stops sign-in for 15 minutes.
+  Leviton send the owner another code. A rate limit stops sign-in for 15 minutes.
 - This server never sends a two-factor code.
 """
 
@@ -127,6 +130,7 @@ class MyLevitonSession:
         self._lock = asyncio.Lock()
         self._blocked: HomeError | None = None
         self._blocked_until: datetime | None = None  # None with _blocked: until restart
+        self._token_rejected = False  # the pause is for a fresh token that was rejected
 
     async def user_id(self) -> str:
         return (await self._current()).user_id
@@ -146,22 +150,39 @@ class MyLevitonSession:
         reply = await self._send(path, query, token.value, token_in_query)
         if reply.status != 401:
             return reply
+        if self._paused_after_rejection():
+            # Keep the token: it still works for other requests, and discarding it
+            # would mean a sign-in on the next call, which the pause is there to stop.
+            raise HomeError(
+                errors.AUTH_FAILURE,
+                "My Leviton rejected the token for this request. A token was rejected "
+                "straight after signing in, so sign-in is paused for 15 minutes; this "
+                "clears by itself.",
+            )
         _LOGGER.info("My Leviton rejected the token; signing in again")
         await self._discard(token)
         token = await self._current()
         reply = await self._send(path, query, token.value, token_in_query)
         if reply.status == 401:
             # The login worked but its token did not. Signing in again at once would
-            # only repeat that, so wait as for a rate limit; a restart is not needed.
-            await self._discard(token)
+            # only repeat that, so pause as for a rate limit; a restart is not needed.
+            # The fresh token is kept: requests it works for go on working.
             error = HomeError(
                 errors.AUTH_FAILURE,
                 "My Leviton rejected a token straight after signing in. "
-                "Not signing in again for 15 minutes.",
+                "Sign-in is paused for 15 minutes; this clears by itself.",
             )
             self._blocked, self._blocked_until = error, self._clock() + RATE_LIMIT_PAUSE
+            self._token_rejected = True
             raise error
         return reply
+
+    def _paused_after_rejection(self) -> bool:
+        return (
+            self._token_rejected
+            and self._blocked_until is not None
+            and self._clock() < self._blocked_until
+        )
 
     async def _send(
         self, path: str, query: Mapping[str, str] | None, token: str, token_in_query: bool
@@ -210,6 +231,7 @@ class MyLevitonSession:
             if self._blocked_until is None or self._clock() < self._blocked_until:
                 raise self._blocked
             self._blocked = self._blocked_until = None
+            self._token_rejected = False
         # Reading secrets may run `op read` for many seconds: keep the event loop free.
         credentials = await asyncio.to_thread(self._credentials)
         _LOGGER.info("Signing in to My Leviton")
@@ -224,6 +246,7 @@ class MyLevitonSession:
             _LOGGER.warning("My Leviton sign-in refused: %s (HTTP %d)", error.code, reply.status)
             self._blocked = error
             self._blocked_until = None if pause is None else self._clock() + pause
+            self._token_rejected = False
             raise error
         token = _parse_token(reply.body)
         if token is None:
