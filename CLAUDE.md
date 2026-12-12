@@ -31,7 +31,7 @@ Not in scope: rules that run on their own inside the server, Leviton scenes and 
 - A command targets one named device, one kind in a room, or one kind across the home. A target never mixes kinds.
 - A target of appliances includes open-flame appliances; a target of lights never includes an appliance (owner, 2026-12-11).
 - Names must match the server's list exactly (case ignored). On a mismatch, change nothing and return the real names. Never pick a substitute.
-- Commands are always available: there is no enable setting. A loose cap stops runaway loops only; a group command counts once.
+- Commands are always available: there is no enable setting. A loose cap stops runaway loops only: 30 commands a minute (the figure the owner accepted as the example), where a command with a kind target counts once. No daily cap and no cooldown.
 - Brightness outside a light's range goes to the nearest allowed value, and the result says what was set. Setting a brightness turns the light on.
 - Fan speeds are low, medium, high and max. Turning a fan on without a speed uses its last speed.
 - Turning on an open-flame appliance returns a flame warning for the assistant to pass on. Nothing is blocked, and turning one off gives no warning.
