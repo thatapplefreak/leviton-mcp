@@ -11,7 +11,8 @@ Raw responses from the probe are in `samples/` (git-ignored; they contain real h
 
 - ✅ Base URL: `https://my.leviton.com/api` (LoopBack 3 style REST). Dev/QA: `mydev.leviton.com`, `myqa.leviton.com`.
 - ✅ Online check: `GET https://my.leviton.com/apiversion` → `1.71.0`, no auth.
-- ✅ Auth header: `Authorization: <token id>` (the raw token, no `Bearer`).
+- ✅ Auth header: `Authorization: <token id>` (the raw token, no `Bearer`). An invalid token answers HTTP 401 with
+  `{"error": {…, "code": "AUTHORIZATION_REQUIRED"}}` (checked 2026-12-11).
 - LoopBack `filter` and `where` are sent by the app as **headers** `Filter:` and `Where:` (JSON strings), not query parameters.
 - ✅ Exception: `/Residences/getAllEnergyConsumptionFor*` take the token as `?access_token=`.
 - ✅ Errors: `{"error": {"statusCode", "name", "message", "code"}}`, e.g. `LoginFailureError`, `AUTHORIZATION_REQUIRED`.
@@ -131,6 +132,11 @@ IotWhem             data: {"IotCt": [{"id": <ct id>, "power": …, "activePower"
 - There is no snapshot when live mode starts, and live mode showed no benefit: six 4-minute live sessions across both hubs
   (steady loads) produced no reports at all, while every observed change that evening arrived at the normal setting.
   What live mode adds is not established. Nothing so far needs it.
+- ⚠️ Two-pole circuits (checked 2026-12-11, not settled): on a loaded two-pole smart breaker, leg 1 carried the
+  load while leg 2 read zero current and zero `power2`. A 240 V load would draw on both legs, so either the load used
+  one leg only or leg 2 is not reported. Breaker `rmsVoltage`/`rmsVoltage2` were null; the hub's `rmsVoltageA/B`
+  were present, and leg 1 `power` was below `rmsCurrent` × `rmsVoltageA`. So `power + power2` as a
+  two-pole circuit's draw is unconfirmed; the server reports both legs and says so.
 - Not verified: how accurate the stored watts are. One leg of the grid CT (`activePower2`) did not change for about an
   hour while the other leg changed several times. A check against the following hour's kWh has not been done.
 
@@ -143,10 +149,17 @@ Whole home, with a per-hub, per-breaker and per-CT breakdown in one response. Da
 
 | Call | Parameters | Rows |
 |---|---|---|
-| `GET /Residences/getAllEnergyConsumptionForDay` | `id, startDay, timezone, access_token` | 24 hourly |
+| `GET /Residences/getAllEnergyConsumptionForDay` | `id, startDay, timezone, access_token` | 24 hourly, local midnight to 23:00 of `startDay` |
 | `…ForWeek` | `id, startDay, timezone, access_token` | 7 daily, ending the day before `startDay` |
-| `…ForMonth` | `id, billingDayInMonth, timezone, access_token` | 30 daily |
-| `…ForYear` | `id, billingDayInEndMonth, timezone, access_token` | 12 monthly |
+| `…ForMonth` | `id, billingDayInMonth, timezone, access_token` | 30 daily, ending the day before the date given |
+| `…ForYear` | `id, billingDayInEndMonth, timezone, access_token` | 12 monthly, January to the month of the date given |
+
+✅ (2026-12-11, all four views) With today's local date as `YYYY-MM-DD` in the date parameter of every view
+and the residence's `timezone.id` as `timezone`, each call answered HTTP 200 with the row ranges above. In the
+day view, hours that have not started yet are present with zero values. Row `timestamp` is
+`YYYY-MM-DD HH:MM:SS.000000000` (local) for hourly, monthly and 30-day rows, and `YYYY-MM-DD` for 7-day rows.
+The year view in that run had a January-to-current-month range; whether that is "this calendar year" or
+"12 months ending this month" could not be told apart in December.
 
 Response shape:
 
@@ -165,9 +178,12 @@ row = {"x": 1-based index, "timestamp", "energyConsumption", "energyImport", "to
 
 `totalCost` uses the residence's `energyCost`. Breakers are keyed by panel **position**, CTs by **channel**.
 
-⚠️ `timezone` should be the residence's `timezone.id`. The probe runs that produced these results passed the whole
-`timezone` object by mistake; the hourly rows still lined up with local time, so the cloud appears to fall back to the
-residence's own zone, but a call with a correct `timezone` value has not been made yet.
+✅ `timezone` is the residence's `timezone.id` (an IANA name). A day-view call with that value returned rows
+identical, timestamps and values, to a call that passed the whole `timezone` object (as an early probe run did by
+mistake), so the cloud falls back to the residence's own zone when the value is not a zone name. Hourly rows start
+at local midnight.
+
+✅ An invalid `access_token` on an energy call answers HTTP 401 with a plain-text body (`Unauthorized`), not JSON.
 The per-device `energyConsumptionFor*` endpoints were not needed and remain unexplored.
 
 ## Live updates (websocket) ✅
