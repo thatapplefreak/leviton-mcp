@@ -14,6 +14,9 @@
 - A rejected password, a two-factor request or a locked account stops all further
   sign-in until the server restarts: each attempt could lock the account or make
   Leviton send the owner another code. A rate limit stops sign-in for 15 minutes.
+- A read answered 502, 503 or 504 (a passing failure of the cloud) is sent once more
+  after a short pause. Nothing else is retried that way: not a timeout, a connection
+  failure or any other status, and never the login or a command request.
 - A command request is sent once: never retried, and a 401 on it neither signs in
   nor discards the token.
 - This server never sends a two-factor code.
@@ -46,6 +49,8 @@ SECRET_KEYS = (ENV_EMAIL, ENV_PASSWORD)
 
 EXPIRY_MARGIN = timedelta(hours=1)
 RATE_LIMIT_PAUSE = timedelta(minutes=15)
+RETRY_PAUSE = 1.0  # seconds before a read answered with a passing server error is sent again
+PASSING_FAILURES = frozenset({502, 503, 504})
 
 _NOT_RETRIED = "Sign-in is not retried until the server restarts."
 TWO_FACTOR_MESSAGE = (
@@ -80,7 +85,7 @@ class _Token:
     value: str = field(repr=False)
     user_id: str
     usable_until: datetime | None  # None: use until rejected
-    # The whole login response: the live connection signs in with it.
+    # The whole login response: the token cache's format, and where the email comes from.
     response: Mapping[str, Any] = field(repr=False, default_factory=dict)
 
 
@@ -136,8 +141,11 @@ class MyLevitonSession:
         http: LevitonHttp,
         clock: Clock,
         credentials: Callable[[], Credentials],
+        *,
+        retry_pause: float = RETRY_PAUSE,
     ) -> None:
         self._settings = settings
+        self._retry_pause = retry_pause
         self._http = http
         self._clock = clock
         self._credentials = credentials
@@ -200,10 +208,6 @@ class MyLevitonSession:
             and self._clock() < self._blocked_until
         )
 
-    async def login_response(self) -> Mapping[str, Any]:
-        """The whole login response of the token in use, for the live connection."""
-        return (await self._current()).response
-
     async def command_token(self) -> str:
         """The token for one command request, obtained as its own step: it may sign in,
         as any call may, so a failure here means the request was never sent."""
@@ -229,6 +233,26 @@ class MyLevitonSession:
         )
 
     async def _send(
+        self, path: str, query: Mapping[str, str] | None, token: str, token_in_query: bool
+    ) -> Reply:
+        """Send one GET, and once more after a pause if it was answered with a passing
+        server error. Two such answers in a row are ``SERVICE_UNAVAILABLE``."""
+        reply = await self._send_once(path, query, token, token_in_query)
+        if reply.status not in PASSING_FAILURES:
+            return reply
+        # The status only: paths hold IDs, and energy queries hold the token.
+        _LOGGER.warning("My Leviton answered HTTP %d; sending the read once more", reply.status)
+        await asyncio.sleep(self._retry_pause)
+        reply = await self._send_once(path, query, token, token_in_query)
+        if reply.status in PASSING_FAILURES:
+            raise HomeError(
+                errors.SERVICE_UNAVAILABLE,
+                "My Leviton answered with a server error twice. This usually passes within "
+                "a minute or two.",
+            )
+        return reply
+
+    async def _send_once(
         self, path: str, query: Mapping[str, str] | None, token: str, token_in_query: bool
     ) -> Reply:
         if token_in_query:

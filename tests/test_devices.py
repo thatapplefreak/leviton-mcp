@@ -132,10 +132,15 @@ async def test_fan_levels_map_to_speeds(cloud, make_server, level, speed, exact)
     assert "brightness" not in device and "brightness_range" not in device
 
 
-async def test_a_fan_that_is_off_shows_no_speed(cloud, client):
-    one_device(cloud, model="D24SF", icon="ceiling-fan", power="OFF", brightness=75)
+@pytest.mark.parametrize(("level", "speed", "exact"), [(75, "high", True), (60, "medium", False)])
+async def test_a_fan_that_is_off_shows_the_speed_turning_it_on_uses(
+    cloud, client, level, speed, exact
+):
+    one_device(cloud, model="D24SF", icon="ceiling-fan", power="OFF", brightness=level)
     device = await only_device(client)
-    assert device["state"] == "off" and "speed" not in device
+    assert (device["state"], device["speed"]) == ("off", speed)
+    assert ("speed_note" in device) is not exact
+    assert (await data(client, "what_is_on"))["devices"] == []
 
 
 async def test_offline_devices_are_flagged(client):

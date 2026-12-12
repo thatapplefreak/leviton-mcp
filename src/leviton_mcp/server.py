@@ -47,16 +47,21 @@ through the My Leviton cloud.
 - Names must match the lists exactly (case is ignored). On a mismatch the error lists
   the real names: ask the owner which one they meant, and never pick a substitute.
 - A `flame_warning` must always be passed on to the owner.
-- `unconfirmed` with `no_device_message`, `no_live_connection` or
-  `live_connection_lost` is common even when the command worked: the cloud accepted
-  it, but the device list follows the cloud and cannot show whether the device
-  changed. Never resend on your own: tell the owner.
-- `no_answer_from_cloud`: the cloud did not answer, so whether the command was
-  applied is not known. Read the device's state with `list_devices` before sending
-  another command, and tell the owner. Never resend on your own.
-- `could_not_connect`: the cloud could not be reached, so nothing was sent and
-  nothing changed. Tell the owner.
-- `refused_offline`: nothing was sent to that device.
+- Commands return as soon as the cloud answers. `accepted` means the cloud accepted
+  the command and `recorded` is what the cloud now records; neither shows that the
+  device itself changed, and `list_devices` shows the same record. Report it to the
+  owner as accepted by the cloud, not as a change to the device; if the owner needs
+  to be sure, they can check the device.
+- `same_state`: the cloud already recorded that state before the command; the
+  request was still sent.
+- `unknown`: whether the command was applied is not known. Read the device's state
+  with `list_devices` before sending another command, and tell the owner.
+- `failed`: the cloud refused. `not_sent`, `refused_offline`, `skipped`: nothing was
+  sent to that device. `could_not_connect`: the cloud could not be reached, nothing
+  changed.
+- Never resend a command on your own, whatever the outcome.
+- An error from a command tool means nothing was sent: once anything has been sent,
+  a command always returns a result.
 - `COMMAND_LIMIT` means a runaway loop was suspected and nothing was sent: stop and
   tell the owner.
 - `set_device_kind` changes which kind a device counts as; use it only when the owner
@@ -72,6 +77,8 @@ through the My Leviton cloud.
   rejected also needs the owner (sign-in is not retried until the server restarts).
   `AUTH_FAILURE` after a fresh token was rejected, and `RATE_LIMITED`, clear by
   themselves after 15 minutes: tell the owner, and do not retry before then.
+- `SERVICE_UNAVAILABLE` after "a server error twice" is usually brief: tell the
+  owner; a read may be tried again later.
 """
 
 # Reads of the brand's cloud: no side effects.
@@ -177,8 +184,9 @@ def build_server(
     ) -> dict:
         """Every device in the home with its room, kind and state: on or off, a
         dimmable light's brightness (1 to 100) and a fan's speed (low, medium, high,
-        max). Also lists the room names. State is what the cloud last recorded;
-        offline devices show their last known state."""
+        max), also while it is off: that is the speed turn_on uses. Also lists the room
+        names. State is what the cloud last recorded; offline devices show their last
+        known state."""
         return await reads.list_devices(room, kind)
 
     @mcp.tool(annotations=_READ)
@@ -240,8 +248,9 @@ def build_server(
     ) -> dict:
         """Turns on one device, or every device of one kind in a room or the home.
         A fan comes on at its last speed. Turning on an open-flame appliance returns a
-        flame warning that you must pass on to the owner. Each device's outcome says
-        whether the device confirmed it, and what is known when it did not."""
+        flame warning that you must pass on to the owner. Returns as soon as the cloud
+        answers: each device's outcome says whether the cloud accepted the command and
+        what the cloud now records, never whether the device itself changed."""
         return await commands.turn_on(device, room, kind)
 
     @mcp.tool(annotations=_COMMAND)
@@ -258,8 +267,9 @@ def build_server(
         ] = None,
     ) -> dict:
         """Turns off one device, or every device of one kind in a room or the home.
-        Each device's outcome says whether the device confirmed it, and what is known
-        when it did not."""
+        Returns as soon as the cloud answers: each device's outcome says whether the
+        cloud accepted the command and what the cloud now records, never whether the
+        device itself changed."""
         return await commands.turn_off(device, room, kind)
 
     @mcp.tool(annotations=_COMMAND)
@@ -286,7 +296,9 @@ def build_server(
         home. A value outside a light's own range is set to the nearest allowed value,
         and the result says what was set. A light that is off is turned on. Lights that
         cannot dim are skipped, or refused when named. To turn a light off, use
-        turn_off, not a brightness."""
+        turn_off, not a brightness. Returns as soon as the cloud answers: each device's
+        outcome says whether the cloud accepted the command and what the cloud now
+        records, never whether the device itself changed."""
         return await commands.set_brightness(device, room, kind, brightness)
 
     @mcp.tool(annotations=_COMMAND)
@@ -300,7 +312,10 @@ def build_server(
         ] = None,
     ) -> dict:
         """Sets the speed of a fan, or of the fans in a room or the home: low, medium,
-        high or max. A fan that is off is turned on at that speed."""
+        high or max. A fan that is off is turned on at that speed. Returns as soon as
+        the cloud answers: each device's outcome says whether the cloud accepted the
+        command and what the cloud now records, never whether the device itself
+        changed."""
         return await commands.set_speed(device, room, kind, speed)
 
     @mcp.tool(annotations=_KIND)
@@ -345,8 +360,8 @@ def main(argv: list[str] | None = None) -> None:
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
     # The HTTP library logs full request URLs, and the energy URLs carry the token.
-    # The websocket library logs every frame at DEBUG, and the sign-in frame holds the
-    # token and the account's email.
+    # This server opens no websocket, but the library is installed with FastMCP and
+    # logs every frame at DEBUG, so it is held too.
     for name in ("httpx2", "httpcore2", "httpx", "httpcore", "websockets"):
         logging.getLogger(name).setLevel(logging.WARNING)
 

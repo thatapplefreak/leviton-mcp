@@ -1,10 +1,10 @@
 """The `set_device_kind` tool: set or remove one device's kind override.
 
-It changes a file on the host, never the home: it is not a command, is not counted by
-the cap and opens no live connection. The name must be a real device name (case
-ignored); removing may also name an override that matches no device, so a renamed
-device's old entry can be cleaned up. A file that does not load is refused and left as
-it is, so the owner's hand edits are never overwritten. Every other entry is kept.
+It changes a file on the host, never the home: it is not a command and is not counted
+by the cap. The name must be a real device name (case ignored); removing may also name
+an override that matches no device, so a renamed device's old entry can be cleaned up.
+A file that does not load is refused and left as it is, so the owner's hand edits are
+never overwritten. Every other entry is kept.
 """
 
 from __future__ import annotations

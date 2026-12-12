@@ -12,7 +12,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from leviton_mcp import errors
-from leviton_mcp.brand import Brand, Circuit, Device, Kind, Panel, Panels, UsageRow, View
+from leviton_mcp.brand import Brand, Circuit, Device, Kind, Panel, Panels, Record, UsageRow, View
 from leviton_mcp.config import Settings
 from leviton_mcp.errors import HomeError
 from leviton_mcp.kind_overrides import load_kind_overrides
@@ -225,6 +225,20 @@ class Reads:
         return result
 
 
+def record_result(record: Record) -> dict[str, Any]:
+    """A device's state as shown to clients, by list_devices and in command results alike:
+    on or off, a dimmer's brightness while it is on, and a fan's speed whether it is on or
+    off (the speed turning it on uses)."""
+    result: dict[str, Any] = {"state": "on" if record.on else "off"}
+    if record.on and record.brightness is not None:
+        result["brightness"] = record.brightness
+    if record.speed is not None:
+        result["speed"] = record.speed
+        if not record.speed_exact:
+            result["speed_note"] = SPEED_NOTE
+    return result
+
+
 def _device_result(device: Device, override: Any) -> dict[str, Any]:
     result: dict[str, Any] = {
         "name": device.name,
@@ -232,19 +246,12 @@ def _device_result(device: Device, override: Any) -> dict[str, Any]:
         "kind": override.kind if override else device.kind,
         "kind_source": "override" if override else "icon" if device.kind_from_icon else "default",
         "online": device.online,
-        "state": "on" if device.on else "off",
+        **record_result(device.record()),
         "control": device.control,
     }
-    if device.control == "dimmer":
-        if device.on and device.brightness is not None:
-            result["brightness"] = device.brightness
-        if device.brightness_range is not None:
-            low, high = device.brightness_range
-            result["brightness_range"] = {"min": low, "max": high}
-    if device.control == "fan_speeds" and device.on and device.speed is not None:
-        result["speed"] = device.speed
-        if not device.speed_exact:
-            result["speed_note"] = SPEED_NOTE
+    if device.control == "dimmer" and device.brightness_range is not None:
+        low, high = device.brightness_range
+        result["brightness_range"] = {"min": low, "max": high}
     return result
 
 

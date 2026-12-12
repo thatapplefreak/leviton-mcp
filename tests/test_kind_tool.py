@@ -28,7 +28,7 @@ def kinds(result: dict) -> dict[str, tuple[str, str]]:
     return {d["name"]: (d["kind"], d["kind_source"]) for d in result["devices"]}
 
 
-async def test_setting_a_kind_writes_a_private_file_used_at_once(settings, cloud, live, client):
+async def test_setting_a_kind_writes_a_private_file_used_at_once(settings, cloud, client):
     result = await data(client, "set_device_kind", device="den hearth", kind="open_flame_appliance")
     assert result == {
         "device": "Den Hearth",
@@ -51,7 +51,6 @@ async def test_setting_a_kind_writes_a_private_file_used_at_once(settings, cloud
     assert [d["name"] for d in command["devices"]] == ["Den Hearth"]
     assert "flame_warning" in command
     assert cloud.patches() == [(203, {"power": "ON"})]
-    assert live.opened == 1  # for the command only, never for the kind change
 
 
 async def test_changing_and_removing_an_override(settings, client):

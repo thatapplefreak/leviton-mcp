@@ -1,5 +1,6 @@
 """What every client sees: the tool list, the requests that go out, and what is scrubbed."""
 
+import importlib
 import json
 import logging
 import re
@@ -114,6 +115,7 @@ async def test_no_read_tool_offers_to_change_anything(client):
         if tool.name not in READ_TOOLS:
             continue
         words = tool.name.split("_") + tool.description.lower().replace(",", " ").split()
+        words = [w for w in words if w.strip(".:;") not in COMMAND_TOOLS]  # a mention only
         assert not any(word.startswith(CHANGE_WORDS) for word in words), tool.name
 
 
@@ -141,12 +143,23 @@ def enum_of(schema: dict) -> list:
 
 
 async def test_the_command_descriptions_say_what_clients_must_know(client):
-    tools = {t.name: t.description for t in await client.list_tools()}
+    tools = {t.name: " ".join(t.description.split()) for t in await client.list_tools()}
     assert "last speed" in tools["turn_on"] and "flame warning" in tools["turn_on"]
     for phrase in ("nearest allowed value", "says what was set", "is turned on",
                    "skipped", "refused when named", "turn_off"):  # fmt: skip
         assert phrase in tools["set_brightness"], phrase
     assert "off is turned on at that speed" in tools["set_speed"]
+    for name in COMMAND_TOOLS:
+        assert (
+            "Returns as soon as the cloud answers: each device's outcome says whether the "
+            "cloud accepted the command and what the cloud now records, never whether the "
+            "device itself changed." in tools[name]
+        ), name
+    assert "flame" not in tools["turn_off"] and "speed" not in tools["turn_off"]
+    assert (
+        "a fan's speed (low, medium, high, max), also while it is off: that is the speed "
+        "turn_on uses." in tools["list_devices"]
+    )
 
 
 async def test_no_input_is_a_brand_id(client):
@@ -169,15 +182,23 @@ async def test_the_server_instructions_say_what_clients_must_know():
         "only send a command the owner asked for in this conversation, once",
         "`appliance` includes open-flame appliances; `light` never includes an appliance",
         "`flame_warning` must always be passed on to the owner",
-        "`unconfirmed` with `no_device_message`, `no_live_connection` or "
-        "`live_connection_lost` is common even when the command worked",
-        "`no_answer_from_cloud`: the cloud did not answer, so whether the command was "
-        "applied is not known. Read the device's state with `list_devices` before sending "
-        "another command",
-        "`could_not_connect`: the cloud could not be reached, so nothing was sent and "
-        "nothing changed",
-        "Never resend on your own",
-        "`refused_offline`: nothing was sent",
+        "Commands return as soon as the cloud answers. `accepted` means the cloud accepted "
+        "the command and `recorded` is what the cloud now records; neither shows that the "
+        "device itself changed, and `list_devices` shows the same record. Report it to the "
+        "owner as accepted by the cloud, not as a change to the device; if the owner needs "
+        "to be sure, they can check the device.",
+        "`same_state`: the cloud already recorded that state before the command; the "
+        "request was still sent.",
+        "`unknown`: whether the command was applied is not known. Read the device's state "
+        "with `list_devices` before sending another command, and tell the owner.",
+        "`failed`: the cloud refused. `not_sent`, `refused_offline`, `skipped`: nothing was "
+        "sent to that device. `could_not_connect`: the cloud could not be reached, nothing "
+        "changed.",
+        "Never resend a command on your own, whatever the outcome.",
+        "An error from a command tool means nothing was sent: once anything has been sent, "
+        "a command always returns a result.",
+        '`SERVICE_UNAVAILABLE` after "a server error twice" is usually brief: tell the '
+        "owner; a read may be tried again later.",
         "`COMMAND_LIMIT` means a runaway loop was suspected and nothing was sent",
         "`set_device_kind`",
         "as the cloud last recorded",
@@ -193,6 +214,8 @@ async def test_the_server_instructions_say_what_clients_must_know():
         "do not retry",
     ):
         assert phrase in text, phrase
+    for gone in ("unconfirmed", "no_device_message", "live connection", "confirmed it"):
+        assert gone not in text, gone
 
 
 async def test_no_result_contains_an_identifier_or_a_secret(cloud, settings, client):
@@ -350,8 +373,8 @@ async def test_logs_hold_no_password_or_token_even_at_debug(cloud, settings, mak
 async def test_the_email_in_a_cached_login_is_scrubbed_without_a_sign_in(
     cloud, client, monkeypatch, caplog
 ):
-    """The live connection sends the whole login response, email included. With a cached
-    token no sign-in loads the credentials, so the cached response itself registers it."""
+    """The cached login response holds the account's email. With a cached token no
+    sign-in loads the credentials, so the cached response itself registers it."""
     install_log_scrubbing()
     monkeypatch.setattr(redact_module, "_known_secrets", set())
     await data(client, "turn_on", device="Study Lamp")
@@ -385,3 +408,19 @@ async def test_errors_name_files_without_their_directory(settings, client, tmp_p
     settings.token_path.chmod(0o640)
     text = (await call(client, "what_is_on")).content[0].text
     assert "token.json" in text and str(tmp_path) not in text
+
+
+async def test_no_tool_run_in_full_opens_a_websocket(no_network, client):
+    await run_every_tool(client)
+    assert no_network == []
+
+
+@pytest.mark.parametrize("module", ["websockets", "websockets.asyncio.client",
+                                    "websockets.sync.client"])  # fmt: skip
+def test_any_websocket_attempt_is_caught(no_network, module):
+    """The guard the no-network fixture installs: an attempt fails at once and is recorded,
+    and the fixture then fails the test at teardown."""
+    with pytest.raises(AssertionError, match="may open a websocket"):
+        importlib.import_module(module).connect("wss://socket.example.invalid")
+    assert no_network == ["wss://socket.example.invalid"]
+    no_network.clear()  # expected here, so that teardown passes

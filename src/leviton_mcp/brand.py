@@ -17,7 +17,7 @@ KINDS: tuple[Kind, ...] = ("light", "fan", "appliance", "open_flame_appliance")
 Control = Literal["on_off", "dimmer", "fan_speeds"]
 Speed = Literal["low", "medium", "high", "max"]
 View = Literal["day", "7_days", "30_days", "12_months"]
-Outcome = Literal["confirmed", "unconfirmed", "refused_offline", "skipped", "failed", "not_sent"]
+Outcome = Literal["accepted", "unknown", "refused_offline", "skipped", "failed", "not_sent"]
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,10 @@ class Device:
     brightness_range: tuple[int, int] | None = None  # dimmers only
     speed: Speed | None = None  # fan-speed controllers only
     speed_exact: bool = True  # False when the stored level lay between two speeds
+
+    def record(self) -> Record:
+        """The device's state as the cloud recorded it."""
+        return Record(self.on, self.brightness, self.speed, self.speed_exact)
 
 
 @dataclass(frozen=True)
@@ -92,15 +96,41 @@ class Instruction:
     """What one device is told to do by a command.
 
     ``power_on`` and ``power_off`` take no value. ``brightness`` takes a value already
-    kept within the light's range, and ``speed`` a speed. ``then_turn_on`` asks for the
-    device to be turned on after the brightness or speed: the tool layer decides it from
-    the fresh read.
+    kept within the light's range, and ``speed`` a speed. A brightness or speed means
+    "at this level, and on": the brand sends the fewest confirmed requests that ask for
+    that, deciding from the cloud's answers.
     """
 
     what: Literal["power_on", "power_off", "brightness", "speed"]
     brightness: int | None = None
     speed: Speed | None = None
-    then_turn_on: bool = False
+
+
+@dataclass(frozen=True)
+class Record:
+    """A device's state as the cloud records it: from a read, or from its answer to a
+    command request."""
+
+    on: bool
+    brightness: int | None = None  # dimmers only
+    speed: Speed | None = None  # fan-speed controllers only
+    speed_exact: bool = True  # False when the stored level lay between two speeds
+
+    def shows(self, order: Instruction) -> bool:
+        """Whether this record shows what *order* asks for: on or off, and for a
+        brightness or speed, that level exactly."""
+        if order.what == "power_off":
+            return not self.on
+        if not self.on:
+            return False
+        if order.what == "brightness":
+            return self.brightness == order.brightness
+        if order.what == "speed":
+            return self.speed == order.speed and self.speed_exact
+        return True
+
+
+NOT_READABLE: Literal["not_readable"] = "not_readable"
 
 
 @dataclass(frozen=True)
@@ -109,15 +139,18 @@ class DeviceOutcome:
 
     outcome: Outcome
     reason: str | None = None
-    http_status: int | None = None  # the cloud's answer, for a failure
-    turn_on_sent: bool = False  # a request to turn the device on was handed to the network
+    http_status: int | None = None  # the cloud's answer, when a status caused the reason
     reached_cloud: bool = False  # at least one request was handed to the network
+    turn_on_sent: bool = False  # a request to turn the device on was handed to the network
+    level_accepted: bool = False  # the brightness or speed request was answered 200
+    # From the cloud's last 200 answer for the device: None when there was none, or
+    # NOT_READABLE when that answer could not be read.
+    recorded: Record | Literal["not_readable"] | None = None
 
 
 @dataclass(frozen=True)
 class CommandReport:
     outcomes: tuple[DeviceOutcome, ...]  # one per device, in the order given
-    live_connection: bool  # whether the live connection opened
     # Why the devices marked not_sent were left alone, when any were.
     stopped_by: str | None = None
 
@@ -142,14 +175,14 @@ class Brand(Protocol):
         instructions: Sequence[tuple[Device, Instruction]],
         before_first_request: Callable[[], None],
     ) -> CommandReport:
-        """Send each device its instruction, in this order, and wait a few seconds for
-        each device's own message. Never resends.
+        """Send each device its instruction, in this order, and return as soon as the
+        cloud has answered the last request (or it has failed). Never resends, and
+        waits for nothing else.
 
         *before_first_request* is called once, just before the first request is handed
         to the network (the command cap counts the command then). Devices refused
         offline or skipped are never passed in. Raises ``HomeError`` only before anything
-        is sent; from then on every failure is an outcome. Whatever happens, including
-        cancellation, the live connection is closed before this returns.
+        is sent; from then on every failure is an outcome.
         """
         ...
 

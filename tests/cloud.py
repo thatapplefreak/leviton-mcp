@@ -4,7 +4,9 @@ Field names follow the confirmed responses in ``research/API.md``. Every name, I
 and reading here is made up. The fake records every request and fails the test on
 any request that is not on the confirmed list, or that it has no reply for. It
 accepts the one confirmed write, a PATCH of one switch with one allowed field, and
-applies it to its switch records as the real cloud does.
+applies it to its switch records as the real cloud does: a brightness to a switch that
+is off records it on at that level (confirmed on the models tested), unless a test
+says the switch leaves it off. The answer is the whole updated switch record.
 """
 
 from __future__ import annotations
@@ -285,22 +287,36 @@ class FakeCloud:
     fail: Any = None  # an httpx2 exception class to raise instead of answering
     problems: list[str] = field(default_factory=list)  # unconfirmed or unexpected requests
     # Per switch ID, the answers to its next PATCHes in order: an HTTP status, an httpx2
-    # exception class to raise, or LOST (applied, but the answer never arrives). Once
-    # used up, a PATCH is answered 200.
+    # exception class to raise, LOST (applied, but the answer never arrives), HANG,
+    # CONNECT_HANG, or an ``Answered`` (applied, answered 200 with a chosen body). Once
+    # used up, a PATCH is applied and answered 200 with the updated record.
     patch_replies: dict[int, list[Any]] = field(default_factory=dict)
-    # Called with (switch ID, body) when a PATCH is accepted: the fake live connection.
-    on_accepted: list[Callable[[int, dict], None]] = field(default_factory=list)
-    # Every request and live connection event in order, for tests of ordering.
+    # Switches on which a brightness request leaves a switch that is off still off.
+    level_leaves_off: set[int] = field(default_factory=set)
+    # Per path, the answers to its next GETs in order: an HTTP status (answered with an
+    # HTML page for 5xx), an httpx2 exception class to raise, or HANG. Once used up, the
+    # GET is answered as usual.
+    get_replies: dict[str, list[Any]] = field(default_factory=dict)
+    # Every request in order, for tests of ordering.
     timeline: Timeline = field(default_factory=lambda: Timeline())
+    # The PATCHes since the last read of the switches: a command reads them fresh first.
+    _patched: set[str] = field(default_factory=set)
 
     def transport(self) -> httpx2.MockTransport:
         return httpx2.MockTransport(self.handle_async)
 
     async def handle_async(self, request: httpx2.Request) -> httpx2.Response:
-        """As ``handle``, but a HANG reply never answers (until the caller gives up)."""
+        """As ``handle``, but a HANG reply never answers (until the caller gives up), and
+        CONNECT_HANG behaves as a transport that cannot connect: it waits out every
+        connect stage the request's own limits allow (the pool, then TCP, then TLS),
+        then fails to connect."""
         response = self.handle(request)
         if response is HANG:
             await asyncio.Event().wait()
+        if response is CONNECT_HANG:
+            limits = request.extensions.get("timeout", {})
+            await asyncio.sleep((limits.get("pool") or 0) + 2 * (limits.get("connect") or 0))
+            raise httpx2.ConnectTimeout("canned connect timeout", request=request)
         return response
 
     def logins(self) -> list[Sent]:
@@ -339,6 +355,17 @@ class FakeCloud:
             raise AssertionError(f"request outside the confirmed list: {method} {path}")
         if request.url.host != "my.leviton.com" or request.url.scheme != "https":
             raise AssertionError(f"request to an unexpected host: {request.url.host}")
+        if method == "GET" and path.endswith("/iotSwitches"):
+            self._patched.clear()  # a command starts with this read
+        if method == "GET" and self.get_replies.get(path):
+            reply = self.get_replies[path].pop(0)
+            if reply is HANG:
+                return HANG
+            if not isinstance(reply, int):
+                raise reply("canned failure", request=request)
+            if reply >= 500:
+                return httpx2.Response(reply, html=BAD_GATEWAY_PAGE)
+            return httpx2.Response(reply, json={"error": {"statusCode": reply}})
         if (method, path) in self.overrides:
             status, payload = self.overrides[(method, path)]
             return httpx2.Response(status, json=payload)
@@ -370,22 +397,31 @@ class FakeCloud:
             raise AssertionError(f"unconfirmed switch PATCH: query {query}, body {body}")
         if request.headers.get("content-type") != "application/json":
             raise AssertionError("a switch PATCH without the JSON content type")
+        sent = f"{switch_id} {json.dumps(body, sort_keys=True)}"
+        if sent in self._patched:
+            raise AssertionError(f"the same PATCH twice in one command: {sent}")
+        self._patched.add(sent)
         replies = self.patch_replies.get(switch_id, [])
         reply = replies.pop(0) if replies else 200
-        if reply is HANG:
-            return HANG
-        if not isinstance(reply, int) and reply is not LOST:
+        if reply is HANG or reply is CONNECT_HANG:
+            return reply
+        if isinstance(reply, type) and issubclass(reply, Exception):
             raise reply("canned failure", request=request)
         if token not in self.valid_tokens:
             return httpx2.Response(401, json=REJECTED)
-        if reply is not LOST and reply != 200:
+        if isinstance(reply, int) and reply != 200:
             return httpx2.Response(reply, json={"error": {"statusCode": reply}})
         record = self.switch(switch_id)
+        if "brightness" in body and switch_id not in self.level_leaves_off:
+            record["power"] = "ON"
         record.update(body)
-        for listener in self.on_accepted:
-            listener(switch_id, dict(body))
         if reply is LOST:
             raise httpx2.ReadTimeout("canned lost answer", request=request)
+        if isinstance(reply, Answered):
+            answer = reply.body(copy.deepcopy(record))
+            if isinstance(answer, bytes):
+                return httpx2.Response(200, content=answer)
+            return httpx2.Response(200, json=answer)
         return ok(record)
 
     def answer(self, path: str, query: dict[str, str]) -> httpx2.Response:
@@ -415,11 +451,27 @@ class FakeCloud:
 
 LOST = object()  # a PATCH the cloud applies but never answers
 HANG = object()  # a request the cloud never answers, and does not apply
+CONNECT_HANG = object()  # a request that cannot connect within its own limits
+BAD_GATEWAY_PAGE = "<html><body><h1>502 Bad Gateway</h1></body></html>"
+
+
+@dataclass(frozen=True)
+class Answered:
+    """A PATCH the cloud applies and answers 200, with the body *body* builds from the
+    updated record: a JSON value, or bytes sent as they are."""
+
+    body: Callable[[dict], Any]
+
+
+NOT_JSON = Answered(lambda record: BAD_GATEWAY_PAGE.encode())
+NO_POWER = Answered(lambda record: {k: v for k, v in record.items() if k != "power"})
+OTHER_ID = Answered(lambda record: {**record, "id": record["id"] + 1000})
+SHOWS_OFF = Answered(lambda record: {**record, "power": "OFF"})
 
 
 class Timeline(list):
-    """Every request and live connection event in order. Tests can wait for an event,
-    and hooks run as each one is added (to change the fakes mid-command)."""
+    """Every request in order. Tests can wait for a request, and hooks run as each one
+    is added (to change the fakes mid-command)."""
 
     def __init__(self) -> None:
         super().__init__()

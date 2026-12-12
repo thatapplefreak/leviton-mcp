@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import socket
+import warnings
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -17,25 +19,55 @@ from leviton_mcp.leviton.adapter import Timings
 from leviton_mcp.server import build_server
 
 from .cloud import EMAIL, PASSWORD, FakeCloud, login_response
-from .live import FakeLive
 
 # 15:20 in the invented home's zone (America/Denver, daylight time).
 NOW = datetime(2026, 3, 10, 21, 20, tzinfo=UTC)
-# The command timings, shortened so that no test waits seconds.
-FAST = Timings(ready=0.5, settle=0.02, request=1.0, confirm=0.15)
+# The timings, shortened so that no test waits seconds.
+FAST = Timings(request=1.0, retry_pause=0.05)
+
+# Every way the websocket library opens a client connection, by module.
+WEBSOCKET_CONNECTS = {
+    "websockets": ("connect", "unix_connect"),
+    "websockets.asyncio.client": ("connect", "unix_connect"),
+    "websockets.sync.client": ("connect", "unix_connect"),
+    "websockets.legacy.client": ("connect", "unix_connect", "Connect"),
+    "websockets.trio.client": ("connect", "unix_connect"),
+}
+
+
+class WebsocketAttempts(list):
+    """Every attempt to open a websocket during a test. Any attempt fails the test."""
 
 
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
-    """Fail loudly if anything tries to open a real connection."""
+    """Fail loudly if anything tries to open a real connection, or any websocket."""
 
     def refuse(*args, **kwargs):
         raise AssertionError("tests must not open network connections")
 
     monkeypatch.setattr(socket.socket, "connect", refuse)
     monkeypatch.setattr(socket.socket, "connect_ex", refuse)
-    # Name lookups too: a websocket that was not replaced by the fake looks up its host first.
     monkeypatch.setattr(socket, "getaddrinfo", refuse)
+
+    attempts = WebsocketAttempts()
+
+    def refuse_websocket(*args, **kwargs):
+        attempts.append(args[0] if args else kwargs.get("uri"))
+        raise AssertionError("nothing in this server may open a websocket")
+
+    for name, functions in WEBSOCKET_CONNECTS.items():
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)  # the legacy module
+                module = importlib.import_module(name)
+        except ImportError:  # an optional backend that is not installed
+            continue
+        for function in functions:
+            if hasattr(module, function):
+                monkeypatch.setattr(module, function, refuse_websocket)
+    yield attempts
+    assert list(attempts) == [], f"a websocket was opened: {list(attempts)}"
 
 
 class FakeClock:
@@ -75,13 +107,6 @@ def cloud():
 
 
 @pytest.fixture
-def live(cloud, settings):
-    fake = FakeLive(cloud, settings)
-    yield fake
-    fake.check_closed()  # recorded as a cloud problem, which the cloud fixture then fails
-
-
-@pytest.fixture
 def clock() -> FakeClock:
     return FakeClock()
 
@@ -92,7 +117,7 @@ def env() -> dict[str, str]:
 
 
 @pytest.fixture
-def make_server(settings, cloud, live, clock, env) -> Callable[..., Any]:
+def make_server(settings, cloud, clock, env) -> Callable[..., Any]:
     def make(**overrides: Any):
         brand = connect(
             overrides.get("settings", settings),
@@ -100,7 +125,6 @@ def make_server(settings, cloud, live, clock, env) -> Callable[..., Any]:
             clock=clock,
             env=overrides.get("env", env),
             op_reader=overrides.get("op_reader", no_op),
-            socket_opener=overrides.get("socket_opener", live.open),
             timings=overrides.get("timings", FAST),
         )
         return build_server(brand, overrides.get("settings", settings), clock=clock)

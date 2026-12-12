@@ -4,9 +4,10 @@ of every result.
 
 A command reads the home fresh, matches names exactly with case ignored, refuses
 devices the cloud shows offline, and hands the brand one instruction per device. The brand
-sends only confirmed requests, waits a few seconds for each device's own message and
-never resends. Once anything has been sent the tool returns a result, never an error,
-so that what was sent is never hidden.
+sends only confirmed requests, never resends, and returns as soon as the cloud has
+answered. A result says what the cloud accepted and what it records, never that a device
+changed (``docs/adr/0004``). Once anything has been sent the tool returns a result, never
+an error, so that what was sent is never hidden.
 """
 
 from __future__ import annotations
@@ -17,13 +18,23 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from leviton_mcp import errors
-from leviton_mcp.brand import KINDS, Brand, Device, DeviceOutcome, Home, Instruction, Kind, Speed
+from leviton_mcp.brand import (
+    KINDS,
+    NOT_READABLE,
+    Brand,
+    Device,
+    DeviceOutcome,
+    Home,
+    Instruction,
+    Kind,
+    Speed,
+)
 from leviton_mcp.command_cap import CommandCap
 from leviton_mcp.config import Settings
 from leviton_mcp.errors import HomeError
 from leviton_mcp.kind_overrides import KindOverride, load_kind_overrides
 from leviton_mcp.times import Clock
-from leviton_mcp.tools import KIND_FILTERS, folded, listing
+from leviton_mcp.tools import KIND_FILTERS, folded, listing, record_result
 
 CommandName = Literal["turn_on", "turn_off", "set_brightness", "set_speed"]
 
@@ -31,43 +42,63 @@ FORMS = (
     "Give one of: `device`; `device` and `room` (for two devices with the same name); "
     "`kind` and `room`; or `kind` alone for the whole home."
 )
-# Each note is given only when an outcome it describes occurred, and says no more than
-# is known for that outcome.
-CONFIRMATION_NOTE = (  # no_device_message, no_live_connection, live_connection_lost
-    "For the devices unconfirmed with no_device_message, no_live_connection or "
-    "live_connection_lost, the cloud accepted the command but the device's own message "
-    "was not received within 5 seconds. In testing this happened for about a third of "
-    "commands that did work, so it does not mean the command failed. The device list "
-    "changes as soon as the cloud accepts a command, so it cannot show whether the device "
-    "changed. Do not resend on your own: tell the owner, who can check the device."
+# Each note is given only when an outcome or flag it describes occurred, and says no more
+# than is known for it.
+ACCEPTED_NOTE = (  # accepted
+    "accepted means the cloud accepted every request sent for the device, and recorded is "
+    "the device's state as the cloud's answer records it. The cloud records a command as soon "
+    "as it accepts it, so neither shows whether the device itself acted on it, and "
+    "list_devices shows the same record. Tell the owner the command was accepted, not that "
+    "the device changed. If the owner needs to be sure, they can check the device. Do not "
+    "resend on your own."
 )
-NO_ANSWER_NOTE = (  # no_answer_from_cloud
-    "For the devices unconfirmed with no_answer_from_cloud, the request reached the "
-    "network but the cloud did not answer, so whether the command was applied is not "
-    "known. Read the device's state with list_devices before sending another command, "
-    "and tell the owner. Do not resend on your own."
+SAME_STATE_NOTE = (  # same_state
+    "same_state means the cloud's record already showed the requested state before the "
+    "command (see before). The request was still sent, because the record can be out of "
+    "date. It does not show what the device itself was doing."
 )
-DIFFERENT_STATE_NOTE = (  # device_reported_different_state
-    "For the devices unconfirmed with device_reported_different_state, the cloud accepted "
-    "the command but the device's own message reported a different state. Tell the owner, "
-    "who can check the device. Do not resend on your own."
+RECORD_DIFFERS_NOTE = (  # record_differs
+    "For the devices accepted with record_differs, the cloud accepted every request, but its "
+    "answer records a different state from the one requested (see recorded). Tell the owner. "
+    "Do not resend on your own."
+)
+RECORD_NOT_READABLE_NOTE = (  # record_not_readable
+    "For the devices accepted with record_not_readable, the cloud accepted every request, but "
+    "its answer could not be read, so what the cloud now records is not known. Read the "
+    "device's state with list_devices, and tell the owner. Do not resend on your own."
+)
+UNKNOWN_NOTE = (  # unknown
+    "For the devices marked unknown, a request was sent but the cloud did not answer it "
+    "(no_answer_from_cloud) or answered with an error of its own (cloud_error), so whether "
+    "it was applied is not known. list_devices shows whether the cloud recorded it: read it "
+    "before sending another command, and tell the owner. Do not resend on your own."
 )
 COULD_NOT_CONNECT_NOTE = (  # could_not_connect
     "The server could not connect to the cloud, so the request that failed to connect was "
     "not sent and changed nothing, and nothing was sent to the devices marked not_sent. "
     "The home's or the server's internet connection may be down: tell the owner."
 )
-_ACCEPTED_REASONS = frozenset({"no_device_message", "no_live_connection", "live_connection_lost"})
 OFFLINE_NOTE = "The cloud shows these devices offline, so nothing was sent to them."
 NOT_SENT_NOTES = {
     "rate_limited": "The cloud started limiting requests",
     "sign_in_rejected": "The cloud rejected the sign-in for a request",
     "no_answer_from_cloud": "The cloud did not answer a request",
+    "cloud_error": "The cloud answered a request with an error of its own",
     "sign_in_failed": "The server could not sign in to send a request",
     "could_not_connect": "The server could not connect to the cloud",
     "not_sendable": "The server could not send a request (see the server log)",
 }
-OUTCOME_ORDER = ("confirmed", "unconfirmed", "refused_offline", "skipped", "failed", "not_sent")
+# The per-device notes when the brightness or speed was accepted and the request to turn
+# the device on then was not.
+TURN_ON_NOTES = {
+    "turned_on_refused": "The cloud accepted the {level}, but refused the request to turn "
+    "the device on.",
+    "turn_on_not_sent": "The cloud accepted the {level}, but the request to turn the device "
+    "on could not be sent.",
+    "unknown": "The cloud accepted the {level}, but whether it applied the request to turn "
+    "the device on is not known.",
+}
+OUTCOME_ORDER = ("accepted", "unknown", "refused_offline", "skipped", "failed", "not_sent")
 KIND_WORDS: dict[str, str] = {
     "light": "a light",
     "fan": "a fan",
@@ -156,11 +187,7 @@ class Commands:
             if target.control != "dimmer":
                 return None, DeviceOutcome("skipped", "cannot_dim"), None
             value, note = _within_range(target, requested)
-            return (
-                Instruction("brightness", brightness=value, then_turn_on=not target.on),
-                None,
-                note,
-            )
+            return Instruction("brightness", brightness=value), None, note
 
         return await self._run(
             "set_brightness", device, room, kind, {"brightness": requested}, plan
@@ -174,7 +201,7 @@ class Commands:
         ) -> tuple[Instruction | None, DeviceOutcome | None, str | None]:
             if target.control != "fan_speeds":
                 return None, DeviceOutcome("skipped", "no_speeds"), None
-            return Instruction("speed", speed=speed, then_turn_on=not target.on), None, None
+            return Instruction("speed", speed=speed), None, None
 
         return await self._run("set_speed", device, room, kind, {"speed": speed}, plan)
 
@@ -206,7 +233,7 @@ class Commands:
                     plan.device, plan.kind
                 )
             to_send = [p for p in plans if p.instruction is not None]
-            live, stopped_by = "not needed", None
+            stopped_by = None
             if to_send:
                 # The cap counts the command only once a request is about to go out.
                 report = await self._brand.run_command(
@@ -215,9 +242,8 @@ class Commands:
                 )
                 for plan, outcome in zip(to_send, report.outcomes, strict=True):
                     plan.outcome = outcome
-                live = "opened" if report.live_connection else "not opened"
                 stopped_by = report.stopped_by
-        return _result(command, target, requested, plans, live, stopped_by)
+        return _result(command, target, requested, plans, stopped_by)
 
 
 ALLOWED_KINDS: dict[CommandName, tuple[str, ...]] = {
@@ -349,7 +375,6 @@ def _result(
     target: dict[str, Any],
     requested: dict[str, Any] | None,
     plans: list[_Plan],
-    live: str,
     stopped_by: str | None,
 ) -> CommandResult:
     entries = []
@@ -364,41 +389,33 @@ def _result(
         }
         if outcome.reason:
             entry["reason"] = outcome.reason
-        if outcome.reason == "cloud_refused" and outcome.http_status is not None:
+        if outcome.http_status is not None:
             entry["http_status"] = outcome.http_status
+        entry["before"] = record_result(plan.device.record())
+        if outcome.recorded is not None:
+            recorded = outcome.recorded
+            entry["recorded"] = None if recorded == NOT_READABLE else record_result(recorded)
         order = plan.instruction
         if order is not None and outcome.reached_cloud:
+            if plan.device.record().shows(order):
+                entry["same_state"] = True
             if order.what == "brightness":
                 entry["brightness_set"] = order.brightness
                 if plan.brightness_note:
                     entry["brightness_note"] = plan.brightness_note
             elif order.what == "speed":
                 entry["speed_set"] = order.speed
-            stored = "brightness" if order.what == "brightness" else "speed"
-            if outcome.reason == "turned_on_refused":
-                entry["note"] = f"The {stored} was stored, but turning the device on was refused."
-            elif outcome.reason == "turn_on_not_sent":
-                entry["note"] = (
-                    f"The {stored} was stored, but the request to turn the device on could not "
-                    "be sent."
-                )
-            elif (
-                order.then_turn_on
-                and outcome.turn_on_sent
-                and outcome.reason != "no_answer_from_cloud"  # not known to have happened
-            ):
-                entry["turned_on"] = True
-        if (
-            command == "turn_on"
-            and plan.kind == "open_flame_appliance"
-            and outcome.reached_cloud
-            and outcome.turn_on_sent
-        ):
+            if outcome.level_accepted:
+                key = "unknown" if outcome.outcome == "unknown" else outcome.reason or ""
+                if key in TURN_ON_NOTES:
+                    entry["note"] = TURN_ON_NOTES[key].format(level=order.what)
+        if command == "turn_on" and plan.kind == "open_flame_appliance" and outcome.turn_on_sent:
             entry["flame_warning"] = True
             flames.append(plan.device.name)
         entries.append(entry)
     occurred = [e["outcome"] for e in entries]
     counts = {o: occurred.count(o) for o in OUTCOME_ORDER if o in occurred}
+    reasons = {e.get("reason") for e in entries}
     result = CommandResult(command=command, target=target)
     if requested is not None:
         result["requested"] = requested
@@ -414,23 +431,22 @@ def _result(
             f"Flame warning: {_name_text(flames)} {verb} {noun}, and a command to turn "
             f"{pronoun} on was sent. Tell the owner."
         )
-    reasons = {e.get("reason") for e in entries if e["outcome"] == "unconfirmed"}
-    if reasons & _ACCEPTED_REASONS:
-        result["confirmation_note"] = CONFIRMATION_NOTE
-    if "no_answer_from_cloud" in reasons:
-        result["no_answer_note"] = NO_ANSWER_NOTE
-    if "device_reported_different_state" in reasons:
-        result["different_state_note"] = DIFFERENT_STATE_NOTE
-    if any(e.get("reason") == "could_not_connect" for e in entries) or (
-        stopped_by == "could_not_connect"
-    ):
+    if "accepted" in counts:
+        result["accepted_note"] = ACCEPTED_NOTE
+    if any(e.get("same_state") for e in entries):
+        result["same_state_note"] = SAME_STATE_NOTE
+    if "record_differs" in reasons:
+        result["record_differs_note"] = RECORD_DIFFERS_NOTE
+    if "record_not_readable" in reasons:
+        result["record_not_readable_note"] = RECORD_NOT_READABLE_NOTE
+    if "unknown" in counts:
+        result["unknown_note"] = UNKNOWN_NOTE
+    if "could_not_connect" in reasons or stopped_by == "could_not_connect":
         result["could_not_connect_note"] = COULD_NOT_CONNECT_NOTE
     if "refused_offline" in counts:
         result["offline_note"] = OFFLINE_NOTE
     if "not_sent" in counts:
         cause = NOT_SENT_NOTES.get(stopped_by or "", "A request failed")
         result["not_sent_note"] = f"{cause}, so nothing was sent to the devices marked not_sent."
-    result.log_detail = (
-        ", ".join(f"{o} {n}" for o, n in counts.items()) + f"; live connection {live}"
-    )
+    result.log_detail = ", ".join(f"{o} {n}" for o, n in counts.items())
     return result

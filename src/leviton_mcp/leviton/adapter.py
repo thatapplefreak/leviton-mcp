@@ -1,8 +1,9 @@
 """My Leviton as a brand: finding the home and turning Leviton records into brand records.
 
 Shapes and field names are from ``research/API.md``. Every value from the cloud is
-checked for type before use; an answer this code does not understand is
-``SERVICE_UNAVAILABLE``, never a guess.
+checked for type before use. A read answer this code does not understand is
+``SERVICE_UNAVAILABLE``, never a guess; a command answer it cannot read is reported as
+not readable.
 """
 
 from __future__ import annotations
@@ -11,21 +12,24 @@ import asyncio
 import logging
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from leviton_mcp import errors
 from leviton_mcp.brand import (
+    NOT_READABLE,
     Circuit,
     CommandReport,
     Device,
     DeviceOutcome,
     Home,
     Instruction,
+    Outcome,
     Panel,
     Panels,
+    Record,
     Speed,
     Usage,
     UsageRow,
@@ -33,10 +37,8 @@ from leviton_mcp.brand import (
 )
 from leviton_mcp.errors import HomeError
 from leviton_mcp.leviton.client import LevitonHttp, NotSent, Reply
-from leviton_mcp.leviton.confirmation import verdict
 from leviton_mcp.leviton.icons import kind_for
-from leviton_mcp.leviton.live import LiveConnection, SocketOpener, open_websocket
-from leviton_mcp.leviton.session import MyLevitonSession
+from leviton_mcp.leviton.session import RETRY_PAUSE, MyLevitonSession
 from leviton_mcp.times import Clock
 
 _LOGGER = logging.getLogger(__name__)
@@ -54,28 +56,34 @@ _POWER_ON = {"power": "ON"}
 
 @dataclass(frozen=True)
 class Timings:
-    """How long a command waits, in seconds. Fixed in code; tests shorten them."""
+    """Limits and pauses, in seconds. Fixed in code; tests shorten them."""
 
-    ready: float = 5.0  # from connecting to "ready", else carry on without it
-    settle: float = 1.0  # after subscribing, before the first request
-    request: float = 10.0  # one command request
-    confirm: float = 5.0  # for the device's own message, after its last request
+    request: float = 10.0  # one command request, and getting its token
+    retry_pause: float = RETRY_PAUSE  # before a read with a passing server error is resent
 
 
 @dataclass
 class _Sending:
     """One device's progress through a command."""
 
-    switch_id: str
-    bodies: list[dict[str, Any]]
-    sent: dict[str, Any] = field(default_factory=dict)  # every field handed over, merged
-    mark: int = 0
-    deadline: float = 0.0
-    outcome: DeviceOutcome | None = None  # decided without the device's message
-    waiting: bool = False
+    device: Device
+    order: Instruction
     handed: bool = False  # a request was handed to the network
     turn_on_sent: bool = False  # a turn-on request was handed to the network
-    no_answer: bool = False
+    level_accepted: bool = False  # the brightness or speed request was answered 200
+    recorded: Record | Literal["not_readable"] | None = None  # from the last 200 answer
+    outcome: DeviceOutcome | None = None
+
+    def done(self, outcome: Outcome, reason: str | None = None, status: int | None = None) -> None:
+        self.outcome = DeviceOutcome(
+            outcome,
+            reason,
+            status,
+            reached_cloud=self.handed,
+            turn_on_sent=self.turn_on_sent,
+            level_accepted=self.level_accepted,
+            recorded=self.recorded,
+        )
 
 
 # view -> (request path suffix, date parameter name)
@@ -233,29 +241,65 @@ class _Residence:
     rate: float | None
 
 
-def _bodies(order: Instruction) -> list[dict[str, Any]]:
-    """The confirmed single-field requests for *order*, in the order to send them.
+def _first_body(order: Instruction) -> dict[str, Any]:
+    """The first confirmed single-field request for *order*.
 
-    Brightness (or speed) goes before power, so that a light that was off does not
-    come on at its old brightness first.
+    A brightness or speed goes first and alone: a light that was off must never be asked
+    to come on at its old brightness first. Whether "power on" follows depends on the
+    cloud's answer to it.
     """
     if order.what == "power_on":
-        return [dict(_POWER_ON)]
+        return dict(_POWER_ON)
     if order.what == "power_off":
-        return [{"power": "OFF"}]
+        return {"power": "OFF"}
     if order.what == "brightness" and order.brightness is not None:
-        first = {"brightness": order.brightness}
-    elif order.what == "speed" and order.speed is not None:
-        first = {"brightness": SPEED_LEVEL[order.speed]}
-    else:
-        raise HomeError(errors.INTERNAL, "Unexpected internal error. See the server log.")
-    return [first, dict(_POWER_ON)] if order.then_turn_on else [first]
+        return {"brightness": order.brightness}
+    if order.what == "speed" and order.speed is not None:
+        return {"brightness": SPEED_LEVEL[order.speed]}
+    raise HomeError(errors.INTERNAL, "Unexpected internal error. See the server log.")
+
+
+def _recorded(body: Any, device: Device) -> Record | None:
+    """The record in the cloud's answer to a switch PATCH (the whole updated switch), or
+    None when the answer cannot be read."""
+    if not isinstance(body, dict) or body.get("power") not in ("ON", "OFF"):
+        return None
+    if "id" in body and str(body["id"]) != device.key:
+        return None
+    level = body.get("brightness")
+    whole = (
+        not isinstance(level, bool)
+        and isinstance(level, (int, float))
+        and math.isfinite(level)
+        and float(level).is_integer()
+    )
+    on = body["power"] == "ON"
+    if not whole:
+        return Record(on)
+    if device.control == "dimmer":
+        return Record(on, brightness=int(level))
+    if device.control == "fan_speeds":
+        speed, exact = _speed(int(level))
+        return Record(on, speed=speed, speed_exact=exact)
+    return Record(on)
 
 
 # A refusal that stops the rest of a command, and why.
 _STOPPING = {429: "rate_limited", 401: "sign_in_rejected"}
 # Errors from sending a request that leave unknown whether the cloud got it.
 _NO_ANSWER = (errors.TIMEOUT, errors.SERVICE_UNAVAILABLE)
+
+
+@dataclass(frozen=True)
+class _Unsent:
+    """A request that was never handed to the network, and why."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
+class _Unanswered:
+    """A request handed to the network that got no answer."""
 
 
 class MyLeviton:
@@ -267,13 +311,11 @@ class MyLeviton:
         http: LevitonHttp,
         clock: Clock,
         *,
-        socket_opener: SocketOpener = open_websocket,
         timings: Timings | None = None,
     ) -> None:
         self._session = session
         self._http = http
         self._clock = clock
-        self._socket_opener = socket_opener
         self._timings = timings or Timings()
         self._residence: _Residence | None = None
 
@@ -410,13 +452,11 @@ class MyLeviton:
         instructions: Sequence[tuple[Device, Instruction]],
         before_first_request: Callable[[], None],
     ) -> CommandReport:
-        plans = [_Sending(device.key, _bodies(order)) for device, order in instructions]
-        if not all(p.switch_id.isascii() and p.switch_id.isdigit() for p in plans):
-            raise _not_understood()  # switch IDs are numbers; checked before anything is sent
-        timings = self._timings
-        async with asyncio.timeout(timings.request):
-            login = await self._session.login_response()
-        live = LiveConnection(self._socket_opener, login)
+        plans = [_Sending(device, order) for device, order in instructions]
+        for plan in plans:
+            _first_body(plan.order)  # every instruction is complete before anything is sent
+            if not (plan.device.key.isascii() and plan.device.key.isdigit()):
+                raise _not_understood()  # switch IDs are numbers
         counted = False
 
         def first_request() -> None:
@@ -426,131 +466,116 @@ class MyLeviton:
                 before_first_request()
 
         stop: str | None = None
-        try:  # the connection is closed on every way out, cancellation included
-            opened = await live.open_and_watch(
-                [int(p.switch_id) for p in plans],
-                ready_timeout=timings.ready,
-                settle=timings.settle,
-            )
-            for plan in plans:
-                if stop is not None:
-                    plan.outcome = DeviceOutcome("not_sent")
-                    continue
-                stop = await self._send_all(plan, live, first_request)
-            await self._wait(plans, live)
-        finally:
-            await live.close()
-        outcomes = tuple(self._outcome(p, live, opened) for p in plans)
-        return CommandReport(outcomes, opened, stop)
+        for plan in plans:
+            if stop is not None:
+                plan.done("not_sent")
+                continue
+            stop = await self._send_device(plan, first_request)
+        outcomes = tuple(p.outcome or DeviceOutcome("not_sent") for p in plans)
+        return CommandReport(outcomes, stop)
 
-    async def _send_all(
-        self, plan: _Sending, live: LiveConnection, first_request: Callable[[], None]
-    ) -> str | None:
-        """Send one device its requests, one after the other, never twice. Returns why
-        the rest of the command must stop, if it must.
+    async def _send_device(self, plan: _Sending, first_request: Callable[[], None]) -> str | None:
+        """Send one device its requests, one after the other, never twice, and decide its
+        outcome. Returns why the rest of the command must stop, if it must.
 
-        The token is obtained as its own step before each request, because it may need
-        a sign-in: a failure there means the request was never sent. Only a request
-        handed to the network counts as sent.
+        A brightness or speed is followed by "power on" only when the cloud's 200 answer
+        does not readably show the device on (confirmed live on the models tested: it
+        does). Nothing follows a request that was not answered 200.
         """
-        plan.mark = live.mark()
-        limit = self._timings.request
-        for index, body in enumerate(plan.bodies):
-            try:
-                async with asyncio.timeout(limit):
-                    token = await self._session.command_token()
-            except (HomeError, TimeoutError) as exc:
-                code = exc.code if isinstance(exc, HomeError) else errors.TIMEOUT
-                _LOGGER.warning("A command request was not sent: no token (%s)", code)
-                return self._not_sent(plan, index, "sign_in_failed")
-            try:
-                self._session.check_command(plan.switch_id, body)  # the client's own guard
-            except HomeError as exc:
-                _LOGGER.error("A command request was not sent: %s", exc.code)
-                return self._not_sent(plan, index, "not_sendable")
-            first_request()
-            try:
-                async with asyncio.timeout(limit):
-                    reply = await self._session.send_command(plan.switch_id, body, token, limit)
-            except NotSent:
-                # Nothing was written to the network, so nothing can have changed. The
-                # cloud cannot be reached: leave the rest alone too.
-                return self._not_sent(plan, index, "could_not_connect")
-            except (HomeError, TimeoutError) as exc:
-                if isinstance(exc, HomeError) and exc.code not in _NO_ANSWER:
-                    # Refused by this server before it reached the network.
-                    _LOGGER.error("A command request was not sent: %s", exc.code)
-                    return self._not_sent(plan, index, "not_sendable")
-                # Handed over, but whether the cloud applied it is unknown, so the device
-                # may still report.
-                self._handed(plan, body)
-                plan.no_answer = plan.waiting = True
-                plan.deadline = live.now() + self._timings.confirm
-                return "no_answer_from_cloud"
-            self._handed(plan, body)
-            if reply.status != 200:
-                _LOGGER.warning("My Leviton refused a command request: HTTP %d", reply.status)
-                if index > 0:
-                    reason = "turned_on_refused"
-                else:
-                    reason = _STOPPING.get(reply.status, "cloud_refused")
-                plan.outcome = DeviceOutcome(
-                    "failed", reason, reply.status, plan.turn_on_sent, reached_cloud=True
-                )
-                return _STOPPING.get(reply.status)
-        plan.waiting = True
-        plan.deadline = live.now() + self._timings.confirm
+        level = plan.order.what in ("brightness", "speed")
+        body = _first_body(plan.order)
+        sent = await self._send_one(plan, body, first_request)
+        if isinstance(sent, _Unsent):
+            plan.done("not_sent", sent.reason)
+            return sent.reason
+        if isinstance(sent, _Unanswered):
+            plan.done("unknown", "no_answer_from_cloud")
+            return "no_answer_from_cloud"
+        if sent.status != 200:
+            return self._refused(plan, sent.status, "cloud_refused")
+        record = _recorded(sent.body, plan.device)
+        plan.recorded = record or NOT_READABLE
+        if level:
+            plan.level_accepted = True
+            if record is None or not record.on:
+                sent = await self._send_one(plan, dict(_POWER_ON), first_request)
+                if isinstance(sent, _Unsent):
+                    plan.done("failed", "turn_on_not_sent")
+                    return sent.reason
+                if isinstance(sent, _Unanswered):
+                    plan.done("unknown", "no_answer_from_cloud")
+                    return "no_answer_from_cloud"
+                if sent.status != 200:
+                    return self._refused(plan, sent.status, "turned_on_refused")
+                record = _recorded(sent.body, plan.device)
+                plan.recorded = record or NOT_READABLE
+        if record is None:
+            plan.done("accepted", "record_not_readable")
+        elif not record.shows(plan.order):
+            plan.done("accepted", "record_differs")
+        else:
+            plan.done("accepted")
         return None
+
+    @staticmethod
+    def _refused(plan: _Sending, status: int, refusal: str) -> str | None:
+        """A request the cloud answered with a status other than 200."""
+        _LOGGER.warning("My Leviton answered a command request with HTTP %d", status)
+        if status >= 500:
+            # A gateway error does not show that nothing was applied.
+            plan.done("unknown", "cloud_error", status)
+            return "cloud_error"
+        stop = _STOPPING.get(status)
+        reason = refusal if refusal == "turned_on_refused" else stop or refusal
+        plan.done("failed", reason, status)
+        return stop
+
+    async def _send_one(
+        self, plan: _Sending, body: dict[str, Any], first_request: Callable[[], None]
+    ) -> Reply | _Unsent | _Unanswered:
+        """Hand one request to the network, once.
+
+        The token is obtained as its own step before the request, because it may need a
+        sign-in: a failure there means the request was never sent. The client's own guard
+        runs next, and only then does the cap count the command. Only a request handed
+        to the network counts as sent.
+        """
+        limit = self._timings.request
+        switch_id = plan.device.key
+        try:
+            async with asyncio.timeout(limit):
+                token = await self._session.command_token()
+        except (HomeError, TimeoutError) as exc:
+            code = exc.code if isinstance(exc, HomeError) else errors.TIMEOUT
+            _LOGGER.warning("A command request was not sent: no token (%s)", code)
+            return _Unsent("sign_in_failed")
+        try:
+            self._session.check_command(switch_id, body)  # the client's own guard
+        except HomeError as exc:
+            _LOGGER.error("A command request was not sent: %s", exc.code)
+            return _Unsent("not_sendable")
+        first_request()
+        try:
+            async with asyncio.timeout(limit):
+                reply = await self._session.send_command(switch_id, body, token, limit)
+        except NotSent:
+            # Nothing was written to the network, so nothing can have changed. The
+            # cloud cannot be reached: the rest are left alone too.
+            return _Unsent("could_not_connect")
+        except (HomeError, TimeoutError) as exc:
+            if isinstance(exc, HomeError) and exc.code not in _NO_ANSWER:
+                # Refused by this server before it reached the network.
+                _LOGGER.error("A command request was not sent: %s", exc.code)
+                return _Unsent("not_sendable")
+            self._handed(plan, body)
+            return _Unanswered()
+        self._handed(plan, body)
+        return reply
 
     @staticmethod
     def _handed(plan: _Sending, body: dict[str, Any]) -> None:
         plan.handed = True
-        plan.sent.update(body)
         plan.turn_on_sent = plan.turn_on_sent or body == _POWER_ON
-
-    @staticmethod
-    def _not_sent(plan: _Sending, index: int, reason: str) -> str:
-        """The device whose request at *index* could not be sent. Returns the stop."""
-        if index == 0:
-            plan.outcome = DeviceOutcome("not_sent", reason)
-        else:  # the brightness or speed went; the turn-on did not
-            plan.outcome = DeviceOutcome(
-                "failed", "turn_on_not_sent", None, plan.turn_on_sent, reached_cloud=True
-            )
-        return reason
-
-    async def _wait(self, plans: list[_Sending], live: LiveConnection) -> None:
-        """Until every device sent to has confirmed or its wait has ended."""
-        while live.open:
-            pending = [
-                p
-                for p in plans
-                if p.waiting
-                and live.now() < p.deadline
-                and verdict(p.sent, live.messages_since(p.mark, p.deadline), p.switch_id) is None
-            ]
-            if not pending:
-                return
-            seen = live.mark()
-            await live.wait_for_message(seen, min(p.deadline for p in pending) - live.now())
-
-    def _outcome(self, plan: _Sending, live: LiveConnection, opened: bool) -> DeviceOutcome:
-        if plan.outcome is not None:
-            return plan.outcome
-        found = verdict(plan.sent, live.messages_since(plan.mark, plan.deadline), plan.switch_id)
-        if found == "confirmed":
-            return DeviceOutcome("confirmed", None, None, plan.turn_on_sent, reached_cloud=True)
-        if found == "different":
-            reason = "device_reported_different_state"
-        elif plan.no_answer:
-            reason = "no_answer_from_cloud"
-        elif not opened:
-            reason = "no_live_connection"
-        elif live.ended_at is not None and live.ended_at < plan.deadline:
-            reason = "live_connection_lost"  # it dropped before this device's wait ended
-        else:
-            reason = "no_device_message"
-        return DeviceOutcome("unconfirmed", reason, None, plan.turn_on_sent, reached_cloud=True)
 
 
 def _unique(values: Iterable[Any]) -> list[Any]:

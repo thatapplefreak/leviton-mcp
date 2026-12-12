@@ -158,8 +158,9 @@ class LevitonHttp:
         time_limit: float | None = None,
     ) -> Reply:
         """Send one request. *time_limit*, in seconds, replaces the default for this
-        request only; connecting gets half of it, so that a cloud that cannot be reached
-        is told apart from one that does not answer.
+        request only. Waiting for a pooled connection and each stage of connecting (TCP,
+        then TLS) get a quarter of it each, so a cloud that cannot be reached is reported
+        as such well before the limit, and is told apart from one that does not answer.
 
         Raises ``NotSent`` when nothing was written, and otherwise ``TIMEOUT`` or
         ``SERVICE_UNAVAILABLE`` when the request may have reached the cloud.
@@ -206,4 +207,4 @@ class LevitonHttp:
 def _timeout(time_limit: float | None) -> httpx2.Timeout:
     if time_limit is None:
         return httpx2.Timeout(TIMEOUT_SECONDS)
-    return httpx2.Timeout(time_limit, connect=time_limit / 2, pool=time_limit / 2)
+    return httpx2.Timeout(time_limit, connect=time_limit / 4, pool=time_limit / 4)

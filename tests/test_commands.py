@@ -1,24 +1,81 @@
 """Commands for lights, fans and appliances, through `turn_on`, `turn_off`,
-`set_brightness` and `set_speed`, against the fake cloud and the fake live connection.
+`set_brightness` and `set_speed`, against the fake cloud.
 
 The home is invented: step 1's devices plus a second dimmer, an on/off light, an
 appliance on a dimmer, a second fan, and a name that repeats in two rooms.
 """
 
 import asyncio
+import json
 import logging
 from datetime import timedelta
 
 import httpx2
 import pytest
+from fastmcp import Client
 
-from .cloud import FRESH_TOKEN, HANG, LOST, TOKEN, login_response, switch
+from leviton_mcp.leviton import client as client_module
+from leviton_mcp.leviton.adapter import Timings
+
+from .cloud import (
+    CONNECT_HANG,
+    FRESH_TOKEN,
+    HANG,
+    LOST,
+    NO_POWER,
+    NOT_JSON,
+    OTHER_ID,
+    SHOWS_OFF,
+    TOKEN,
+    Answered,
+    is_confirmed,
+    is_confirmed_switch_body,
+    login_response,
+    switch,
+)
 from .conftest import NOW, call, code_of, data, error
-from .live import notification, report
 from .test_devices import write_overrides
 
 STUDY_LAMP, DEN_FAN, DEN_HEARTH, PORCH_LIGHT = 201, 202, 203, 204
 DESK, SHELF, HEATER, DEN_GLOBE, SUNROOM_GLOBE, SUNROOM_FAN = 205, 206, 207, 208, 209, 210
+COMMAND_NAMES = ("turn_on", "turn_off", "set_brightness", "set_speed")
+
+# The notes, written out from the spec rather than taken from the code.
+ACCEPTED_NOTE = (
+    "accepted means the cloud accepted every request sent for the device, and recorded is "
+    "the device's state as the cloud's answer records it. The cloud records a command as soon "
+    "as it accepts it, so neither shows whether the device itself acted on it, and "
+    "list_devices shows the same record. Tell the owner the command was accepted, not that "
+    "the device changed. If the owner needs to be sure, they can check the device. Do not "
+    "resend on your own."
+)
+SAME_STATE_NOTE = (
+    "same_state means the cloud's record already showed the requested state before the "
+    "command (see before). The request was still sent, because the record can be out of "
+    "date. It does not show what the device itself was doing."
+)
+RECORD_DIFFERS_NOTE = (
+    "For the devices accepted with record_differs, the cloud accepted every request, but its "
+    "answer records a different state from the one requested (see recorded). Tell the owner. "
+    "Do not resend on your own."
+)
+RECORD_NOT_READABLE_NOTE = (
+    "For the devices accepted with record_not_readable, the cloud accepted every request, but "
+    "its answer could not be read, so what the cloud now records is not known. Read the "
+    "device's state with list_devices, and tell the owner. Do not resend on your own."
+)
+UNKNOWN_NOTE = (
+    "For the devices marked unknown, a request was sent but the cloud did not answer it "
+    "(no_answer_from_cloud) or answered with an error of its own (cloud_error), so whether "
+    "it was applied is not known. list_devices shows whether the cloud recorded it: read it "
+    "before sending another command, and tell the owner. Do not resend on your own."
+)
+COULD_NOT_CONNECT_NOTE = (
+    "The server could not connect to the cloud, so the request that failed to connect was "
+    "not sent and changed nothing, and nothing was sent to the devices marked not_sent. "
+    "The home's or the server's internet connection may be down: tell the owner."
+)
+OFFLINE_NOTE = "The cloud shows these devices offline, so nothing was sent to them."
 
 
 @pytest.fixture(autouse=True)
@@ -39,26 +96,35 @@ def by_name(result: dict) -> dict[str, dict]:
     return {f"{d['room']}/{d['name']}": d for d in result["devices"]}
 
 
-def commands(cloud) -> list[tuple]:
-    """The command requests and live connection events, in order."""
-    return [e for e in cloud.timeline if e[0] in ("PATCH", "ws")]
+def notes(result: dict) -> set[str]:
+    """The top-level notes present in a command result."""
+    return {key for key in result if key.endswith("_note")}
+
+
+def records(result: dict) -> list[tuple]:
+    return [(d["outcome"], d.get("reason"), d.get("recorded", "absent")) for d in result["devices"]]
+
+
+def patch_of(switch_id: int, body: dict) -> tuple:
+    return ("PATCH", f"/api/IotSwitches/{switch_id}", body)
 
 
 # --- targets ---------------------------------------------------------------------------
 
 
-async def test_a_named_device_is_turned_on_and_confirmed(cloud, live, client):
+async def test_a_named_device_is_turned_off_and_accepted(cloud, client):
     result = await data(client, "turn_off", device="study lamp")
     assert result == {
         "command": "turn_off",
         "target": {"device": "Study Lamp", "room": "Study"},
         "devices": [{"name": "Study Lamp", "room": "Study", "kind": "light",
-                     "outcome": "confirmed"}],
-        "counts": {"confirmed": 1},
+                     "outcome": "accepted", "before": {"state": "on", "brightness": 40},
+                     "recorded": {"state": "off"}}],
+        "counts": {"accepted": 1},
+        "accepted_note": ACCEPTED_NOTE,
     }  # fmt: skip
     assert cloud.patches() == [(STUDY_LAMP, {"power": "OFF"})]
     assert cloud.switch(STUDY_LAMP)["power"] == "OFF"  # the cloud's record changed
-    assert live.opened == 1 and live.closed == 1
 
 
 async def test_a_kind_in_a_room_covers_only_that_kind_in_that_room(cloud, client):
@@ -124,18 +190,18 @@ async def test_a_kind_override_moves_a_device_into_and_out_of_a_kind(settings, c
         {"kind": "light", "room": " "},
     ],
 )
-async def test_any_other_form_is_invalid_and_nothing_is_read(cloud, live, client, arguments):
+async def test_any_other_form_is_invalid_and_nothing_is_read(cloud, client, arguments):
     text = await error(client, "turn_on", **arguments)
     assert code_of(text) == "INVALID_ARGUMENT"
     assert "`kind` alone for the whole home" in text
-    assert cloud.sent == [] and live.opened == 0
+    assert cloud.sent == []
 
 
-async def test_a_wrong_device_name_lists_the_real_names_and_sends_nothing(cloud, live, client):
+async def test_a_wrong_device_name_lists_the_real_names_and_sends_nothing(cloud, client):
     text = await error(client, "turn_on", device="Study Lamps")
     assert code_of(text) == "UNKNOWN_DEVICE"
     assert "Corner Globe, Den Fan, Den Hearth, Porch Light, Study Desk Light" in text
-    assert cloud.patches() == [] and live.opened == 0
+    assert cloud.patches() == []
 
 
 async def test_a_wrong_device_name_in_a_room_lists_that_rooms_devices(client):
@@ -179,34 +245,71 @@ async def test_a_kind_with_no_device_says_which_kinds_are_there(cloud, client):
 # --- what is sent ----------------------------------------------------------------------
 
 
-async def test_turning_on_a_fan_sends_power_only(cloud, client):
-    await data(client, "turn_on", device="Sunroom Fan")
+async def test_a_command_returns_as_soon_as_the_cloud_answers(cloud, make_server):
+    """With the real timings: nothing is waited for once the cloud has answered."""
+    async with Client(make_server(timings=Timings())) as client:
+        await data(client, "list_devices")  # the home is found once per process
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await data(client, "set_brightness", device="Study Desk Light", brightness=30)
+        assert loop.time() - started < 0.5
+    assert len(cloud.patches()) == 1
+
+
+async def test_turning_on_a_fan_sends_power_only_and_shows_its_speed(cloud, client):
+    result = await data(client, "turn_on", device="Sunroom Fan")
     assert cloud.patches() == [(SUNROOM_FAN, {"power": "ON"})]
+    (fan,) = result["devices"]
+    assert fan["before"] == {"state": "off", "speed": "high"}
+    assert fan["recorded"] == {"state": "on", "speed": "high"}
 
 
-async def test_brightness_on_a_light_that_is_off_is_sent_before_power(cloud, client):
-    result = await data(client, "set_brightness", device="Study Desk Light", brightness=30)
-    assert commands(cloud) == [
-        ("ws", "open"),
-        ("ws", "sign-in"),
-        ("ws", "subscribe", DESK),
-        ("PATCH", f"/api/IotSwitches/{DESK}", {"brightness": 30}),
-        ("PATCH", f"/api/IotSwitches/{DESK}", {"power": "ON"}),
-        ("ws", "close"),
+async def test_a_brightness_to_a_light_that_is_off_is_one_request(cloud, client):
+    """The spec's worked example: a lamp that is off, range 10 to 90, asked for 95."""
+    cloud.switch(STUDY_LAMP)["power"] = "OFF"
+    result = await data(client, "set_brightness", device="Study Lamp", brightness=95)
+    assert [e for e in cloud.timeline if e[0] == "PATCH"] == [
+        patch_of(STUDY_LAMP, {"brightness": 90})
     ]
-    assert cloud.timeline.index(("ws", "open")) > max(
+    assert cloud.timeline.index(patch_of(STUDY_LAMP, {"brightness": 90})) > max(
         i for i, e in enumerate(cloud.timeline) if e[0] == "GET"
     )  # the fresh read comes first
-    (device,) = result["devices"]
-    assert device["brightness_set"] == 30 and device["turned_on"] is True
-    assert "brightness_note" not in device
-    assert result["requested"] == {"brightness": 30}
+    assert result["devices"] == [{
+        "name": "Study Lamp", "room": "Study", "kind": "light", "outcome": "accepted",
+        "before": {"state": "off"}, "recorded": {"state": "on", "brightness": 90},
+        "brightness_set": 90,
+        "brightness_note": "Study Lamp allows brightness 10 to 90, so 95 was set to 90.",
+    }]  # fmt: skip
+    assert result["counts"] == {"accepted": 1}
+    assert result["requested"] == {"brightness": 95}
+    assert notes(result) == {"accepted_note"}
 
 
-async def test_brightness_on_a_light_that_is_on_is_sent_alone(cloud, client):
+async def test_a_light_whose_answer_shows_it_still_off_is_then_turned_on(cloud, client):
+    cloud.level_leaves_off.add(DESK)  # a model that behaves unlike the two tested
+    result = await data(client, "set_brightness", device="Study Desk Light", brightness=30)
+    assert cloud.patches() == [(DESK, {"brightness": 30}), (DESK, {"power": "ON"})]
+    (desk,) = result["devices"]
+    assert (desk["outcome"], desk["recorded"]) == ("accepted", {"state": "on", "brightness": 30})
+    assert desk["brightness_set"] == 30 and "note" not in desk
+
+
+@pytest.mark.parametrize("answer", [NOT_JSON, NO_POWER, OTHER_ID, SHOWS_OFF])
+async def test_a_first_answer_that_does_not_show_it_on_is_followed_by_power_on(
+    cloud, client, answer
+):
+    cloud.patch_replies[DESK] = [answer]
+    result = await data(client, "set_brightness", device="Study Desk Light", brightness=30)
+    assert cloud.patches() == [(DESK, {"brightness": 30}), (DESK, {"power": "ON"})]
+    (desk,) = result["devices"]
+    assert desk["outcome"] == "accepted" and "reason" not in desk
+    assert desk["recorded"] == {"state": "on", "brightness": 30}  # from the last answer
+
+
+async def test_a_brightness_to_a_light_that_is_on_is_one_request(cloud, client):
     result = await data(client, "set_brightness", device="Study Lamp", brightness=50)
     assert cloud.patches() == [(STUDY_LAMP, {"brightness": 50})]
-    assert "turned_on" not in result["devices"][0]
+    assert result["devices"][0]["recorded"] == {"state": "on", "brightness": 50}
 
 
 @pytest.mark.parametrize(
@@ -225,6 +328,7 @@ async def test_brightness_goes_to_the_nearest_allowed_value(cloud, client, reque
     (device,) = result["devices"]
     assert device["brightness_set"] == sent
     assert device.get("brightness_note") == note
+    assert device["outcome"] == "accepted" and "reason" not in device
 
 
 async def test_a_light_without_a_known_range_uses_1_to_100_and_says_so(cloud, client):
@@ -235,10 +339,10 @@ async def test_a_light_without_a_known_range_uses_1_to_100_and_says_so(cloud, cl
 
 
 @pytest.mark.parametrize("value", [0, 101, 50.5, "50", True, -3, None])
-async def test_a_brightness_outside_1_to_100_is_invalid(cloud, live, client, value):
+async def test_a_brightness_outside_1_to_100_is_invalid(cloud, client, value):
     text = await error(client, "set_brightness", device="Study Lamp", brightness=value)
     assert code_of(text) == "INVALID_ARGUMENT"
-    assert cloud.sent == [] and live.opened == 0
+    assert cloud.sent == []
 
 
 async def test_a_whole_number_written_with_a_point_is_accepted(cloud, client):
@@ -246,30 +350,37 @@ async def test_a_whole_number_written_with_a_point_is_accepted(cloud, client):
     assert cloud.patches() == [(STUDY_LAMP, {"brightness": 40})]
 
 
-@pytest.mark.parametrize(("speed", "level"), [("low", 25), ("medium", 50), ("high", 75),
-                                              ("max", 100)])  # fmt: skip
-async def test_each_speed_is_sent_as_its_level(cloud, client, speed, level):
+SPEEDS = [("low", 25), ("medium", 50), ("high", 75), ("max", 100)]
+
+
+@pytest.mark.parametrize(("speed", "level"), SPEEDS)
+async def test_each_speed_to_a_fan_that_is_on_is_one_request(cloud, client, speed, level):
     result = await data(client, "set_speed", device="Den Fan", speed=speed)
-    assert cloud.patches() == [(DEN_FAN, {"brightness": level})]  # the fan is on
-    assert result["devices"][0]["speed_set"] == speed
+    assert cloud.patches() == [(DEN_FAN, {"brightness": level})]
+    (fan,) = result["devices"]
+    assert fan["speed_set"] == speed
+    assert fan["recorded"] == {"state": "on", "speed": speed}
     assert result["requested"] == {"speed": speed}
 
 
-async def test_a_fan_that_is_off_is_set_then_turned_on(cloud, client):
-    result = await data(client, "set_speed", device="Sunroom Fan", speed="low")
-    assert [e for e in commands(cloud) if e[0] == "PATCH"] == [
-        ("PATCH", f"/api/IotSwitches/{SUNROOM_FAN}", {"brightness": 25}),
-        ("PATCH", f"/api/IotSwitches/{SUNROOM_FAN}", {"power": "ON"}),
-    ]
-    assert result["devices"][0]["turned_on"] is True
+@pytest.mark.parametrize(("speed", "level"), SPEEDS)
+async def test_each_speed_to_a_fan_that_is_off_is_one_request(cloud, client, speed, level):
+    result = await data(client, "set_speed", device="Sunroom Fan", speed=speed)
+    assert cloud.patches() == [(SUNROOM_FAN, {"brightness": level})]
+    assert result["devices"][0]["recorded"] == {"state": "on", "speed": speed}
 
 
-async def test_a_command_is_sent_even_when_the_device_already_looks_so(cloud, client):
-    await data(client, "turn_on", device="Study Lamp")  # already on
-    assert cloud.patches() == [(STUDY_LAMP, {"power": "ON"})]
+@pytest.mark.parametrize(("speed", "level"), SPEEDS)
+async def test_a_fan_whose_answer_shows_it_still_off_is_then_turned_on(cloud, client, speed, level):
+    cloud.level_leaves_off.add(SUNROOM_FAN)
+    result = await data(client, "set_speed", device="Sunroom Fan", speed=speed)
+    assert cloud.patches() == [(SUNROOM_FAN, {"brightness": level}),
+                               (SUNROOM_FAN, {"power": "ON"})]  # fmt: skip
+    assert result["devices"][0]["recorded"] == {"state": "on", "speed": speed}
 
 
 async def test_each_devices_requests_go_together_in_order(cloud, client):
+    cloud.level_leaves_off.add(DESK)
     await data(client, "set_brightness", kind="light", room="Study", brightness=95)
     assert cloud.patches() == [
         (DESK, {"brightness": 95}),
@@ -278,43 +389,106 @@ async def test_each_devices_requests_go_together_in_order(cloud, client):
     ]
 
 
-async def test_the_subscriptions_wait_before_the_first_request(cloud, live, client):
-    await data(client, "turn_on", kind="light", room="Study")
-    (socket,) = live.sockets
-    assert socket.subscribed == {DESK, STUDY_LAMP, SHELF}
-    first = next(s for s in cloud.sent if s.method == "PATCH")
-    assert first.at - socket.subscribed_at >= 0.02  # the shortened 1-second pause
+# --- before, recorded and same_state ---------------------------------------------------
+
+
+async def test_before_is_shown_for_every_device_in_the_target(cloud, client):
+    cloud.switch(DEN_FAN)["power"] = "OFF"
+    result = await data(client, "set_speed", kind="fan", speed="low")
+    devices = by_name(result)
+    assert devices["Den/Den Fan"]["before"] == {"state": "off", "speed": "medium"}
+    assert devices["Sunroom/Sunroom Fan"]["before"] == {"state": "off", "speed": "high"}
+    lights = await data(client, "set_brightness", kind="light", room="Sunroom", brightness=60)
+    porch, globe = lights["devices"][1], lights["devices"][0]
+    assert (porch["outcome"], porch["before"]) == ("refused_offline", {"state": "off"})
+    assert "recorded" not in porch and "same_state" not in porch
+    assert globe["before"] == {"state": "off"}
+    skipped = await data(client, "set_brightness", kind="light", room="Study", brightness=60)
+    shelf = by_name(skipped)["Study/Study Shelf Light"]
+    assert shelf == {"name": "Study Shelf Light", "room": "Study", "kind": "light",
+                     "outcome": "skipped", "reason": "cannot_dim",
+                     "before": {"state": "off"}}  # fmt: skip
+
+
+async def test_a_fan_between_speeds_shows_the_nearest_with_the_note(cloud, client):
+    cloud.switch(DEN_FAN)["brightness"] = 60
+    result = await data(client, "set_speed", device="Den Fan", speed="medium")
+    (fan,) = result["devices"]
+    assert fan["before"] == {
+        "state": "on",
+        "speed": "medium",
+        "speed_note": "The fan was last recorded between two speeds; this is the nearest speed.",
+    }
+    assert "same_state" not in fan  # recorded between speeds is not that speed exactly
+    assert cloud.patches() == [(DEN_FAN, {"brightness": 50})]
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "switch_id", "body"),
+    [
+        ("turn_on", {"device": "Study Lamp"}, STUDY_LAMP, {"power": "ON"}),
+        ("turn_off", {"device": "Den Hearth"}, DEN_HEARTH, {"power": "OFF"}),
+        ("set_brightness", {"device": "Study Lamp", "brightness": 40}, STUDY_LAMP,
+         {"brightness": 40}),
+        ("set_speed", {"device": "Den Fan", "speed": "medium"}, DEN_FAN, {"brightness": 50}),
+    ],
+)  # fmt: skip
+async def test_a_command_for_the_state_already_recorded_is_sent_and_marked(
+    cloud, client, tool, arguments, switch_id, body
+):
+    result = await data(client, tool, **arguments)
+    assert cloud.patches() == [(switch_id, body)]  # still sent
+    (device,) = result["devices"]
+    assert device["outcome"] == "accepted" and device["same_state"] is True
+    assert result["same_state_note"] == SAME_STATE_NOTE
+    assert notes(result) == {"accepted_note", "same_state_note"}
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("turn_on", {"device": "Study Desk Light"}),
+        ("turn_off", {"device": "Study Lamp"}),
+        ("set_brightness", {"device": "Study Lamp", "brightness": 41}),
+        ("set_brightness", {"device": "Study Desk Light", "brightness": 70}),  # off at 70
+        ("set_speed", {"device": "Den Fan", "speed": "high"}),
+        ("set_speed", {"device": "Sunroom Fan", "speed": "high"}),  # off at high
+    ],
+)
+async def test_a_command_for_another_state_is_not_marked(client, tool, arguments):
+    result = await data(client, tool, **arguments)
+    assert "same_state" not in result["devices"][0]
+    assert "same_state_note" not in result
 
 
 # --- plans -----------------------------------------------------------------------------
 
 
-async def test_an_offline_device_is_refused_and_the_rest_go_ahead(cloud, live, client):
+async def test_an_offline_device_is_refused_and_the_rest_go_ahead(cloud, client):
     result = await data(client, "turn_off", kind="light", room="Sunroom")
     devices = by_name(result)
     assert devices["Sunroom/Porch Light"]["outcome"] == "refused_offline"
-    assert devices["Sunroom/Corner Globe"]["outcome"] == "confirmed"
+    assert devices["Sunroom/Corner Globe"]["outcome"] == "accepted"
     assert cloud.patches() == [(SUNROOM_GLOBE, {"power": "OFF"})]
-    assert live.sockets[0].subscribed == {SUNROOM_GLOBE}
-    assert result["offline_note"] == (
-        "The cloud shows these devices offline, so nothing was sent to them."
-    )
-    assert result["counts"] == {"confirmed": 1, "refused_offline": 1}
+    assert result["offline_note"] == OFFLINE_NOTE
+    assert result["counts"] == {"accepted": 1, "refused_offline": 1}
+    assert notes(result) == {"accepted_note", "same_state_note", "offline_note"}
 
 
-async def test_a_named_offline_device_is_refused(cloud, live, client):
+async def test_a_named_offline_device_is_refused(cloud, client):
     result = await data(client, "turn_on", device="Porch Light")
     assert result["devices"][0]["outcome"] == "refused_offline"
-    assert cloud.patches() == [] and live.opened == 0
+    assert cloud.patches() == []
+    assert notes(result) == {"offline_note"}
 
 
-async def test_all_offline_opens_nothing_and_does_not_count(cloud, live, client, clock):
+async def test_all_offline_sends_nothing_and_does_not_count(cloud, client, clock):
     for record in cloud.switches:
         record["connected"] = False
     for _ in range(31):
         result = await data(client, "turn_off", kind="light")
         assert set(result["counts"]) == {"refused_offline"}
-    assert cloud.patches() == [] and live.opened == 0
+    assert cloud.patches() == []
     cloud.switch(STUDY_LAMP)["connected"] = True
     await data(client, "turn_off", device="Study Lamp")  # the cap was not used up
 
@@ -322,17 +496,16 @@ async def test_all_offline_opens_nothing_and_does_not_count(cloud, live, client,
 async def test_lights_that_cannot_dim_are_skipped_in_a_kind_target(cloud, client):
     result = await data(client, "set_brightness", kind="light", room="Study", brightness=60)
     shelf = by_name(result)["Study/Study Shelf Light"]
-    assert shelf == {"name": "Study Shelf Light", "room": "Study", "kind": "light",
-                     "outcome": "skipped", "reason": "cannot_dim"}  # fmt: skip
+    assert (shelf["outcome"], shelf["reason"]) == ("skipped", "cannot_dim")
     assert SHELF not in {s for s, _ in cloud.patches()}
 
 
-async def test_all_skipped_sends_nothing(cloud, live, client):
+async def test_all_skipped_sends_nothing(cloud, client):
     cloud.switch(DESK)["connected"] = False
     cloud.switch(STUDY_LAMP)["connected"] = False
     result = await data(client, "set_brightness", kind="light", room="Study", brightness=60)
     assert result["counts"] == {"refused_offline": 2, "skipped": 1}
-    assert live.opened == 0
+    assert cloud.patches() == []
 
 
 async def test_a_fan_without_speeds_is_skipped_by_kind_and_refused_by_name(settings, client):
@@ -354,12 +527,12 @@ async def test_a_fan_without_speeds_is_skipped_by_kind_and_refused_by_name(setti
     ],
 )  # fmt: skip
 async def test_brightness_to_a_named_device_that_cannot_take_it_is_unsupported(
-    cloud, live, client, device, message
+    cloud, client, device, message
 ):
     assert await error(client, "set_brightness", device=device, brightness=50) == (
         f"[UNSUPPORTED] {message}"
     )
-    assert cloud.patches() == [] and live.opened == 0
+    assert cloud.patches() == []
 
 
 async def test_speed_to_a_named_light_is_unsupported(cloud, client):
@@ -376,170 +549,150 @@ async def test_unsupported_comes_before_offline_for_a_named_device(cloud, client
 # --- outcomes --------------------------------------------------------------------------
 
 
-async def test_a_silent_device_is_unconfirmed_with_the_note(live, client):
-    live.scripts[STUDY_LAMP] = "silent"
+async def test_an_answer_that_records_another_state_is_flagged(cloud, client):
+    cloud.patch_replies[STUDY_LAMP] = [Answered(lambda record: {**record, "power": "ON"})]
     result = await data(client, "turn_off", device="Study Lamp")
-    assert result["devices"][0]["outcome"] == "unconfirmed"
-    assert result["devices"][0]["reason"] == "no_device_message"
-    assert "the cloud accepted the command" in result["confirmation_note"]
-    assert "Do not resend on your own" in result["confirmation_note"]
-    assert "no_answer_note" not in result and "could_not_connect_note" not in result
+    (lamp,) = result["devices"]
+    assert (lamp["outcome"], lamp["reason"]) == ("accepted", "record_differs")
+    assert lamp["recorded"] == {"state": "on", "brightness": 40}
+    assert result["record_differs_note"] == RECORD_DIFFERS_NOTE
+    assert notes(result) == {"accepted_note", "record_differs_note"}
 
 
-async def test_a_message_after_the_command_does_not_confirm(live, client):
-    live.scripts[STUDY_LAMP] = "after_close"
+async def test_an_answer_with_another_brightness_is_flagged_and_nothing_more_is_sent(cloud, client):
+    cloud.patch_replies[STUDY_LAMP] = [Answered(lambda record: {**record, "brightness": 55})]
+    result = await data(client, "set_brightness", device="Study Lamp", brightness=30)
+    assert cloud.patches() == [(STUDY_LAMP, {"brightness": 30})]  # the answer shows it on
+    (lamp,) = result["devices"]
+    assert (lamp["outcome"], lamp["reason"]) == ("accepted", "record_differs")
+    assert lamp["recorded"] == {"state": "on", "brightness": 55}
+
+
+async def test_a_speed_answer_between_speeds_is_flagged(cloud, client):
+    cloud.patch_replies[DEN_FAN] = [Answered(lambda record: {**record, "brightness": 60})]
+    result = await data(client, "set_speed", device="Den Fan", speed="medium")
+    (fan,) = result["devices"]
+    assert (fan["outcome"], fan["reason"]) == ("accepted", "record_differs")
+    assert fan["recorded"]["speed"] == "medium" and "speed_note" in fan["recorded"]
+
+
+@pytest.mark.parametrize("answer", [NOT_JSON, NO_POWER, OTHER_ID])
+async def test_an_answer_that_cannot_be_read_is_said_so(cloud, client, answer):
+    cloud.patch_replies[STUDY_LAMP] = [answer]
     result = await data(client, "turn_off", device="Study Lamp")
-    assert result["devices"][0]["reason"] == "no_device_message"
-    assert live.sockets[0].held  # it came, but only after the close
+    (lamp,) = result["devices"]
+    assert (lamp["outcome"], lamp["reason"]) == ("accepted", "record_not_readable")
+    assert lamp["recorded"] is None
+    assert result["record_not_readable_note"] == RECORD_NOT_READABLE_NOTE
+    assert notes(result) == {"accepted_note", "record_not_readable_note"}
 
 
-async def test_a_contradicting_device_message_is_unconfirmed(live, client):
-    live.scripts[STUDY_LAMP] = "contradicts"
-    result = await data(client, "turn_off", device="Study Lamp")
-    assert result["devices"][0]["outcome"] == "unconfirmed"
-    assert result["devices"][0]["reason"] == "device_reported_different_state"
+async def test_two_answers_that_cannot_be_read(cloud, client):
+    cloud.patch_replies[DESK] = [NOT_JSON, NO_POWER]
+    result = await data(client, "set_brightness", device="Study Desk Light", brightness=30)
+    assert len(cloud.patches()) == 2
+    assert records(result) == [("accepted", "record_not_readable", None)]
 
 
-async def test_the_clouds_echo_alone_never_confirms(live, client):
-    live.scripts[STUDY_LAMP] = "silent"  # only the echo, with client_id, arrives
-    result = await data(client, "turn_off", device="Study Lamp")
-    assert result["devices"][0]["outcome"] == "unconfirmed"
-
-
-async def test_messages_that_are_not_understood_are_ignored(live, client):
-    live.extra_messages = [
-        "not json",
-        '{"type": "keepalive"}',
-        "[1, 2]",
-        '{"type": "mystery"}',
-        report(STUDY_LAMP),  # before anything was sent: not this command's
-        notification(STUDY_LAMP, {"rssi": -40}, model="IotWhem"),
+async def test_a_readable_answer_without_a_brightness(cloud, client):
+    cloud.patch_replies[STUDY_LAMP] = [
+        Answered(lambda record: {k: v for k, v in record.items() if k != "brightness"})
     ]
-    live.scripts[STUDY_LAMP] = "silent"
-    result = await data(client, "turn_off", device="Study Lamp")
-    assert result["devices"][0]["reason"] == "no_device_message"
+    result = await data(client, "turn_on", device="Study Lamp")
+    assert records(result) == [("accepted", None, {"state": "on"})]
 
 
-@pytest.mark.parametrize("failure", ["refuse", "never_ready"])
-async def test_without_a_live_connection_the_requests_are_still_sent(cloud, live, client, failure):
-    setattr(live, failure, True)
-    result = await data(client, "turn_off", kind="light", room="Study")
-    assert len(cloud.patches()) == 3
-    assert {d["reason"] for d in result["devices"]} == {"no_live_connection"}
-    assert {d["outcome"] for d in result["devices"]} == {"unconfirmed"}
-    assert "confirmation_note" in result
-    assert all(s.subscribed == set() for s in live.sockets)
+@pytest.mark.parametrize("reply", [LOST, HANG, httpx2.ReadTimeout, httpx2.RemoteProtocolError])
+async def test_a_request_without_an_answer_is_unknown(cloud, client, reply):
+    cloud.patch_replies[DESK] = [reply]
+    result = await data(client, "turn_on", kind="light", room="Study")
+    assert cloud.patches() == [(DESK, {"power": "ON"})]
+    assert records(result) == [
+        ("unknown", "no_answer_from_cloud", "absent"),
+        ("not_sent", None, "absent"),
+        ("not_sent", None, "absent"),
+    ]
+    assert result["unknown_note"] == UNKNOWN_NOTE
+    assert result["not_sent_note"] == (
+        "The cloud did not answer a request, so nothing was sent to the devices marked not_sent."
+    )
+    assert notes(result) == {"unknown_note", "not_sent_note"}
+    assert result["counts"] == {"unknown": 1, "not_sent": 2}
 
 
-async def test_a_connection_that_drops_mid_command(cloud, live, client):
-    live.drop_after = 1
-    live.scripts[DESK] = "silent"
-    result = await data(client, "turn_off", kind="light", room="Study")
-    assert [d["outcome"] for d in result["devices"]] == ["unconfirmed"] * 3
-    assert [d["reason"] for d in result["devices"]] == ["live_connection_lost"] * 3
-    assert len(cloud.patches()) == 3
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+async def test_a_server_error_on_a_request_is_unknown_and_never_resent(cloud, client, status):
+    cloud.patch_replies[DESK] = [status]
+    result = await data(client, "turn_on", kind="light", room="Study")
+    assert cloud.patches() == [(DESK, {"power": "ON"})]
+    desk, *rest = result["devices"]
+    assert (desk["outcome"], desk["reason"], desk["http_status"]) == (
+        "unknown", "cloud_error", status)  # fmt: skip
+    assert "recorded" not in desk
+    assert [d["outcome"] for d in rest] == ["not_sent", "not_sent"]
+    assert result["not_sent_note"] == (
+        "The cloud answered a request with an error of its own, so nothing was sent to the "
+        "devices marked not_sent."
+    )
+    assert notes(result) == {"unknown_note", "not_sent_note"}
 
 
-async def test_a_refusal_for_one_device_does_not_stop_the_next(cloud, client):
-    cloud.patch_replies[DESK] = [500]
+@pytest.mark.parametrize("status", [400, 403, 404, 422])
+async def test_a_refusal_for_one_device_does_not_stop_the_next(cloud, client, status):
+    cloud.patch_replies[DESK] = [status]
     result = await data(client, "turn_off", kind="light", room="Study")
     devices = by_name(result)
-    assert devices["Study/Study Desk Light"] | {} == {
+    assert devices["Study/Study Desk Light"] == {
         "name": "Study Desk Light", "room": "Study", "kind": "light",
-        "outcome": "failed", "reason": "cloud_refused", "http_status": 500}  # fmt: skip
-    assert devices["Study/Study Lamp"]["outcome"] == "confirmed"
+        "outcome": "failed", "reason": "cloud_refused", "http_status": status,
+        "before": {"state": "off"}, "same_state": True}  # fmt: skip
+    assert devices["Study/Study Lamp"]["outcome"] == "accepted"
     assert len(cloud.patches()) == 3
+    assert notes(result) == {"accepted_note", "same_state_note"}
 
 
 @pytest.mark.parametrize(
-    ("reply", "outcome", "reason", "why"),
+    ("reply", "outcome", "reason", "status", "why"),
     [
-        (429, "failed", "rate_limited", "The cloud started limiting requests"),
-        (401, "failed", "sign_in_rejected", "The cloud rejected the sign-in"),
-        (httpx2.ReadTimeout, "unconfirmed", "no_answer_from_cloud", "did not answer"),
-        (httpx2.ConnectError, "not_sent", "could_not_connect", "could not connect"),
-        (httpx2.ConnectTimeout, "not_sent", "could_not_connect", "could not connect"),
+        (429, "failed", "rate_limited", 429, "The cloud started limiting requests"),
+        (401, "failed", "sign_in_rejected", 401, "The cloud rejected the sign-in for a request"),
+        (httpx2.ConnectError, "not_sent", "could_not_connect", None,
+         "The server could not connect to the cloud"),
+        (httpx2.ConnectTimeout, "not_sent", "could_not_connect", None,
+         "The server could not connect to the cloud"),
     ],
-)
-async def test_a_stop_condition_leaves_the_rest_alone(cloud, client, reply, outcome, reason, why):
+)  # fmt: skip
+async def test_a_stop_condition_leaves_the_rest_alone(
+    cloud, client, reply, outcome, reason, status, why
+):
     cloud.patch_replies[DESK] = [reply]
     result = await data(client, "turn_off", kind="light", room="Study")
     assert cloud.patches() == [(DESK, {"power": "OFF"})]
     first, *rest = result["devices"]
-    assert (first["outcome"], first["reason"]) == (outcome, reason)
+    assert (first["outcome"], first["reason"], first.get("http_status")) == (
+        outcome, reason, status)  # fmt: skip
     assert [d["outcome"] for d in rest] == ["not_sent", "not_sent"]
     assert all("reason" not in d for d in rest)
-    assert why in result["not_sent_note"]
+    assert result["not_sent_note"] == (
+        f"{why}, so nothing was sent to the devices marked not_sent."
+    )
     expected = {"not_sent": 3} if outcome == "not_sent" else {outcome: 1, "not_sent": 2}
     assert result["counts"] == expected
-    assert "http_status" not in first  # only a plain refusal carries the status
 
 
 @pytest.mark.parametrize("failure", [httpx2.ConnectError, httpx2.ConnectTimeout,
-                                     httpx2.PoolTimeout])  # fmt: skip
+                                     httpx2.PoolTimeout, CONNECT_HANG])  # fmt: skip
 async def test_a_request_that_could_not_connect_was_not_sent(cloud, client, failure):
+    """CONNECT_HANG waits out every connect stage the request's own limits allow: they must
+    end before the request's overall limit, or the request would be reported unknown."""
     cloud.patch_replies[STUDY_LAMP] = [failure]
     result = await data(client, "turn_off", device="Study Lamp")
     (device,) = result["devices"]
     assert (device["outcome"], device["reason"]) == ("not_sent", "could_not_connect")
-    assert "changed nothing" in result["could_not_connect_note"]
-    for claim in ("confirmation_note", "no_answer_note", "flame_warning"):
-        assert claim not in result, claim
-    assert "accepted" not in str(result)
+    assert result["could_not_connect_note"] == COULD_NOT_CONNECT_NOTE
+    assert notes(result) == {"could_not_connect_note", "not_sent_note"}
+    assert "flame_warning" not in result and "recorded" not in device
     assert cloud.switch(STUDY_LAMP)["power"] == "ON"  # the cloud's record never changed
-
-
-async def test_a_turn_on_that_could_not_connect_after_a_brightness(cloud, client):
-    cloud.patch_replies[DESK] = [200, httpx2.ConnectError]
-    result = await data(client, "set_brightness", kind="light", room="Study", brightness=40)
-    desk, lamp, shelf = result["devices"]
-    assert (desk["outcome"], desk["reason"]) == ("failed", "turn_on_not_sent")
-    assert desk["note"] == (
-        "The brightness was stored, but the request to turn the device on could not be sent."
-    )
-    assert "turned_on" not in desk
-    assert lamp["outcome"] == "not_sent"  # the cloud is unreachable: the rest are left alone
-    assert (shelf["outcome"], shelf["reason"]) == ("skipped", "cannot_dim")
-    assert "could_not_connect_note" in result
-    assert cloud.switch(DESK)["power"] == "OFF"
-
-
-async def test_a_turn_on_that_could_not_connect_gives_no_flame_warning(cloud, client):
-    cloud.patch_replies[DEN_HEARTH] = [httpx2.ConnectError]
-    result = await data(client, "turn_on", device="Den Hearth")
-    assert result["devices"][0]["reason"] == "could_not_connect"
-    assert "flame_warning" not in result and "flame_warning" not in result["devices"][0]
-
-
-async def test_a_request_without_an_answer_claims_nothing_was_accepted(cloud, live, client):
-    live.scripts[DESK] = "silent"
-    cloud.patch_replies[DESK] = [httpx2.ReadTimeout]
-    result = await data(client, "turn_off", kind="light", room="Study")
-    desk, *rest = result["devices"]
-    assert (desk["outcome"], desk["reason"]) == ("unconfirmed", "no_answer_from_cloud")
-    assert [d["outcome"] for d in rest] == ["not_sent", "not_sent"]
-    assert result["no_answer_note"] == (
-        "For the devices unconfirmed with no_answer_from_cloud, the request reached the "
-        "network but the cloud did not answer, so whether the command was applied is not "
-        "known. Read the device's state with list_devices before sending another command, "
-        "and tell the owner. Do not resend on your own."
-    )
-    assert "confirmation_note" not in result
-    assert "accepted" not in str(result)
-
-
-async def test_a_turn_on_without_an_answer_is_not_reported_as_turned_on(cloud, live, client):
-    live.scripts[DESK] = "silent"
-    cloud.patch_replies[DESK] = [200, httpx2.ReadTimeout]
-    result = await data(client, "set_brightness", device="Study Desk Light", brightness=40)
-    (desk,) = result["devices"]
-    assert desk["reason"] == "no_answer_from_cloud" and "turned_on" not in desk
-
-
-async def test_a_device_with_no_answer_can_still_confirm(cloud, client):
-    cloud.patch_replies[STUDY_LAMP] = [LOST]  # applied, but the answer never arrives
-    result = await data(client, "turn_off", device="Study Lamp")
-    assert result["devices"][0]["outcome"] == "confirmed"
 
 
 async def test_a_rejected_token_on_a_command_is_not_retried_and_signs_in_nowhere(
@@ -555,29 +708,69 @@ async def test_a_rejected_token_on_a_command_is_not_retried_and_signs_in_nowhere
     assert cloud.logins() == []
 
 
-async def test_a_refused_turn_on_after_an_accepted_brightness(cloud, client):
-    cloud.patch_replies[DESK] = [200, 500]
-    result = await data(client, "set_brightness", device="Study Desk Light", brightness=40)
-    (device,) = result["devices"]
-    assert (device["outcome"], device["reason"]) == ("failed", "turned_on_refused")
-    assert device["brightness_set"] == 40 and "turned_on" not in device
-    assert device["note"] == "The brightness was stored, but turning the device on was refused."
+# --- when the level was accepted and the request to turn on was not -----------------------
+
+
+@pytest.mark.parametrize(("tool", "arguments", "switch_id", "word"), [
+    ("set_brightness", {"device": "Study Desk Light", "brightness": 40}, DESK, "brightness"),
+    ("set_speed", {"device": "Sunroom Fan", "speed": "low"}, SUNROOM_FAN, "speed"),
+])  # fmt: skip
+async def test_a_refused_turn_on_after_an_accepted_level(
+    cloud, client, tool, arguments, switch_id, word
+):
+    cloud.level_leaves_off.add(switch_id)
+    cloud.patch_replies[switch_id] = [200, 400]
+    result = await data(client, tool, **arguments)
     assert len(cloud.patches()) == 2
+    (device,) = result["devices"]
+    assert (device["outcome"], device["reason"], device["http_status"]) == (
+        "failed", "turned_on_refused", 400)  # fmt: skip
+    assert device["note"] == (
+        f"The cloud accepted the {word}, but refused the request to turn the device on."
+    )
+    assert device["recorded"]["state"] == "off"  # from the accepted answer
+    assert notes(result) == set()
 
 
-async def test_no_request_is_ever_sent_twice_to_a_device(cloud, live, client):
-    live.scripts = {DESK: "silent", STUDY_LAMP: "contradicts"}
-    cloud.patch_replies = {SHELF: [500]}
-    await data(client, "set_brightness", kind="light", brightness=50)
-    await data(client, "turn_on", kind="light", room="Study")
-    for command in (cloud.patches()[:5], cloud.patches()[5:]):
-        assert len(command) == len(set(map(repr, command)))
+async def test_a_turn_on_that_could_not_connect_after_a_brightness(cloud, client):
+    cloud.level_leaves_off.add(DESK)
+    cloud.patch_replies[DESK] = [200, httpx2.ConnectError]
+    result = await data(client, "set_brightness", kind="light", room="Study", brightness=40)
+    desk, lamp, shelf = result["devices"]
+    assert (desk["outcome"], desk["reason"]) == ("failed", "turn_on_not_sent")
+    assert desk["note"] == (
+        "The cloud accepted the brightness, but the request to turn the device on could not "
+        "be sent."
+    )
+    assert desk["recorded"] == {"state": "off"}
+    assert lamp["outcome"] == "not_sent"  # the cloud is unreachable: the rest are left alone
+    assert (shelf["outcome"], shelf["reason"]) == ("skipped", "cannot_dim")
+    assert notes(result) == {"could_not_connect_note", "not_sent_note"}
+    assert cloud.switch(DESK)["power"] == "OFF"
+
+
+@pytest.mark.parametrize(("reply", "reason"), [(httpx2.ReadTimeout, "no_answer_from_cloud"),
+                                               (503, "cloud_error")])  # fmt: skip
+async def test_a_turn_on_without_an_answer_after_an_accepted_level(cloud, client, reply, reason):
+    cloud.level_leaves_off.add(SUNROOM_FAN)
+    cloud.patch_replies[SUNROOM_FAN] = [200, reply]
+    result = await data(client, "set_speed", device="Sunroom Fan", speed="max")
+    (fan,) = result["devices"]
+    assert (fan["outcome"], fan["reason"]) == ("unknown", reason)
+    assert fan["note"] == (
+        "The cloud accepted the speed, but whether it applied the request to turn the device on "
+        "is not known."
+    )
+    assert fan["recorded"] == {"state": "off", "speed": "max"}
+    assert fan["speed_set"] == "max"
+    assert notes(result) == {"unknown_note"}
 
 
 # --- a sign-in needed in the middle of a command ----------------------------------------
 
 EXPIRED = NOW + timedelta(days=60)  # past the cached token's life
 REJECTED_LOGIN = (401, {"error": {"statusCode": 401}})
+FRESH_READ = ("GET", "/api/Residences/4101/residentialRooms")  # the last GET of a fresh read
 
 
 def expire_token_at(cloud, clock, event, *login_replies):
@@ -593,47 +786,57 @@ def expire_token_at(cloud, clock, event, *login_replies):
 
 
 async def test_a_failed_sign_in_before_a_request_means_it_was_not_sent(cloud, clock, client):
-    expire_token_at(cloud, clock, ("ws", "sign-in"), httpx2.ReadTimeout)
+    expire_token_at(cloud, clock, FRESH_READ, httpx2.ReadTimeout)
     result = await data(client, "turn_on", device="Den Hearth")
     assert cloud.patches() == []
     (device,) = result["devices"]
     assert (device["outcome"], device["reason"]) == ("not_sent", "sign_in_failed")
     assert "flame_warning" not in result and "flame_warning" not in device
-    assert "could not sign in" in result["not_sent_note"]
-    assert len(cloud.logins()) == 1
-
-
-async def test_a_turn_on_that_could_not_be_sent_after_a_brightness(cloud, clock, client):
-    expire_token_at(cloud, clock, ("PATCH", f"/api/IotSwitches/{DESK}", {"brightness": 40}),
-                    REJECTED_LOGIN)  # fmt: skip
-    result = await data(client, "set_brightness", device="Study Desk Light", brightness=40)
-    assert cloud.patches() == [(DESK, {"brightness": 40})]
-    (device,) = result["devices"]
-    assert (device["outcome"], device["reason"]) == ("failed", "turn_on_not_sent")
-    assert device["brightness_set"] == 40 and "turned_on" not in device
-    assert device["note"] == (
-        "The brightness was stored, but the request to turn the device on could not be sent."
-    )
-
-
-async def test_a_device_not_sendable_after_another_was_sent(cloud, clock, client):
-    expire_token_at(cloud, clock, ("PATCH", f"/api/IotSwitches/{DESK}", {"power": "OFF"}),
-                    REJECTED_LOGIN)  # fmt: skip
-    result = await data(client, "turn_off", kind="light", room="Study")
-    assert cloud.patches() == [(DESK, {"power": "OFF"})]
-    assert [(d["outcome"], d.get("reason")) for d in result["devices"]] == [
-        ("confirmed", None),
-        ("not_sent", "sign_in_failed"),
-        ("not_sent", None),
-    ]
     assert result["not_sent_note"] == (
         "The server could not sign in to send a request, so nothing was sent to the devices "
         "marked not_sent."
     )
+    assert len(cloud.logins()) == 1
+
+
+async def test_a_turn_on_that_could_not_be_sent_after_a_brightness(cloud, clock, client):
+    cloud.level_leaves_off.add(DESK)
+    expire_token_at(cloud, clock, patch_of(DESK, {"brightness": 40}), REJECTED_LOGIN)
+    result = await data(client, "set_brightness", device="Study Desk Light", brightness=40)
+    assert cloud.patches() == [(DESK, {"brightness": 40})]
+    (device,) = result["devices"]
+    assert (device["outcome"], device["reason"]) == ("failed", "turn_on_not_sent")
+    assert device["brightness_set"] == 40
+    assert device["note"] == (
+        "The cloud accepted the brightness, but the request to turn the device on could not "
+        "be sent."
+    )
+
+
+async def test_a_device_not_sendable_after_another_was_sent(cloud, clock, client):
+    expire_token_at(cloud, clock, patch_of(DESK, {"power": "OFF"}), REJECTED_LOGIN)
+    result = await data(client, "turn_off", kind="light", room="Study")
+    assert cloud.patches() == [(DESK, {"power": "OFF"})]
+    assert [(d["outcome"], d.get("reason")) for d in result["devices"]] == [
+        ("accepted", None),
+        ("not_sent", "sign_in_failed"),
+        ("not_sent", None),
+    ]
+
+
+async def test_a_request_the_servers_own_guard_refuses_is_not_sent(cloud, client, monkeypatch):
+    monkeypatch.setattr(client_module, "MAX_BRIGHTNESS", 50)
+    result = await data(client, "set_brightness", device="Study Lamp", brightness=60)
+    assert cloud.patches() == []
+    assert records(result) == [("not_sent", "not_sendable", "absent")]
+    assert result["not_sent_note"] == (
+        "The server could not send a request (see the server log), so nothing was sent to the "
+        "devices marked not_sent."
+    )
 
 
 async def test_a_sign_in_that_hangs_is_cut_off_at_the_request_limit(cloud, clock, client):
-    expire_token_at(cloud, clock, ("ws", "sign-in"), HANG)
+    expire_token_at(cloud, clock, FRESH_READ, HANG)
     started = asyncio.get_running_loop().time()
     result = await data(client, "turn_off", device="Study Lamp")
     assert asyncio.get_running_loop().time() - started < 2.5  # the shortened 10 s is 1 s
@@ -643,19 +846,15 @@ async def test_a_sign_in_that_hangs_is_cut_off_at_the_request_limit(cloud, clock
 
 async def test_a_request_that_hangs_is_cut_off_at_the_request_limit(cloud, client):
     cloud.patch_replies[STUDY_LAMP] = [HANG]
+    started = asyncio.get_running_loop().time()
     result = await data(client, "turn_off", kind="light", room="Study")
-    first, *rest = result["devices"]
-    assert (first["name"], first["outcome"]) == ("Study Desk Light", "confirmed")
-    assert [d["outcome"] for d in rest] == ["unconfirmed", "not_sent"]
-    assert rest[0]["reason"] == "no_answer_from_cloud"
-
-
-async def test_a_subscription_that_hangs_is_cut_off_at_the_ready_limit(cloud, live, client):
-    live.hang_subscribe = True
-    result = await data(client, "turn_off", device="Study Lamp")
-    assert result["devices"][0]["reason"] == "no_live_connection"
-    assert cloud.patches() == [(STUDY_LAMP, {"power": "OFF"})]
-    assert live.closed == 1
+    assert asyncio.get_running_loop().time() - started < 2.5
+    assert [(d["name"], d["outcome"]) for d in result["devices"]] == [
+        ("Study Desk Light", "accepted"),
+        ("Study Lamp", "unknown"),
+        ("Study Shelf Light", "not_sent"),
+    ]
+    assert result["devices"][1]["reason"] == "no_answer_from_cloud"
 
 
 # --- the flame warning -----------------------------------------------------------------
@@ -683,18 +882,11 @@ async def test_the_warning_follows_a_kind_override(cloud, settings, client):
     )
 
 
-@pytest.mark.parametrize("script", ["silent", "contradicts"])
-async def test_the_warning_stands_when_unconfirmed(live, client, script):
-    live.scripts[DEN_HEARTH] = script
+@pytest.mark.parametrize("reply", [LOST, 502, 400, 429, NOT_JSON, SHOWS_OFF])
+async def test_the_warning_stands_whatever_the_outcome(cloud, client, reply):
+    cloud.patch_replies[DEN_HEARTH] = [reply]
     result = await data(client, "turn_on", device="Den Hearth")
-    assert result["devices"][0]["outcome"] == "unconfirmed"
-    assert result["flame_warning"] == FLAME
-
-
-async def test_the_warning_stands_when_the_cloud_refused(cloud, client):
-    cloud.patch_replies[DEN_HEARTH] = [500]
-    result = await data(client, "turn_on", device="Den Hearth")
-    assert result["devices"][0]["outcome"] == "failed"
+    assert result["devices"][0]["flame_warning"] is True
     assert result["flame_warning"] == FLAME
 
 
@@ -708,12 +900,18 @@ async def test_an_offline_or_unsent_open_flame_appliance_gets_no_warning(cloud, 
     result = await data(client, "turn_on", kind="appliance")
     assert "flame_warning" not in result
     cloud.switch(DEN_HEARTH)["connected"] = True
-    cloud.patch_replies[DEN_HEARTH] = []
     cloud.switch(DEN_GLOBE)["customType"] = "plugin"  # an appliance before the hearth
     cloud.patch_replies[DEN_GLOBE] = [429]
     result = await data(client, "turn_on", kind="appliance", room="Den")
     assert by_name(result)["Den/Den Hearth"]["outcome"] == "not_sent"
     assert "flame_warning" not in result
+
+
+async def test_a_turn_on_that_could_not_connect_gives_no_warning(cloud, client):
+    cloud.patch_replies[DEN_HEARTH] = [httpx2.ConnectError]
+    result = await data(client, "turn_on", device="Den Hearth")
+    assert result["devices"][0]["reason"] == "could_not_connect"
+    assert "flame_warning" not in result and "flame_warning" not in result["devices"][0]
 
 
 async def test_a_room_of_appliances_with_one_carries_the_warning(client):
@@ -767,7 +965,7 @@ async def test_a_command_that_fails_before_sending_does_not_count(cloud, clock, 
         text = await error(client, "turn_on", device="Study Shelf Light")
         assert code_of(text) == "SERVICE_UNAVAILABLE"
     fresh = login_response(FRESH_TOKEN, created="2026-05-09T21:00:00.000Z")
-    expire_token_at(cloud, clock, ("ws", "sign-in"), httpx2.ReadTimeout, (200, fresh))
+    expire_token_at(cloud, clock, FRESH_READ, httpx2.ReadTimeout, (200, fresh))
     result = await data(client, "turn_on", device="Study Lamp")  # nothing could be sent
     assert result["devices"][0]["outcome"] == "not_sent"
     cloud.timeline.hooks.clear()
@@ -776,36 +974,137 @@ async def test_a_command_that_fails_before_sending_does_not_count(cloud, clock, 
     assert code_of(await error(client, "turn_off", device="Study Lamp")) == "COMMAND_LIMIT"
 
 
-async def test_two_commands_run_one_after_the_other(cloud, live, client):
-    live.scripts = {DESK: "silent", STUDY_LAMP: "silent"}  # the first waits for its devices
+async def test_the_servers_own_guard_runs_before_the_cap_counts(cloud, client, monkeypatch):
+    """#4: a request the client's own guard refuses never uses up the cap."""
+    monkeypatch.setattr(client_module, "MAX_BRIGHTNESS", 50)
+    for _ in range(31):
+        result = await data(client, "set_brightness", device="Study Lamp", brightness=60)
+        assert records(result) == [("not_sent", "not_sendable", "absent")]
+    assert cloud.patches() == []
+    result = await data(client, "set_brightness", device="Study Lamp", brightness=45)
+    assert result["devices"][0]["outcome"] == "accepted"
+    assert cloud.patches() == [(STUDY_LAMP, {"brightness": 45})]
+
+
+async def test_two_commands_run_one_after_the_other(cloud, client):
     await asyncio.gather(
         data(client, "turn_off", kind="light", room="Study"),
         data(client, "turn_on", device="Den Fan"),
     )
-    events = commands(cloud)
-    opens = [i for i, e in enumerate(events) if e == ("ws", "open")]
-    closes = [i for i, e in enumerate(events) if e == ("ws", "close")]
-    assert len(opens) == 2 and opens[1] > closes[0]  # the second began after the first ended
+    steps = [e[0] for e in cloud.timeline if e[0] in ("GET", "PATCH")]
+    runs = [m for i, m in enumerate(steps) if i == 0 or steps[i - 1] != m]
+    # The home is found once; then each command reads fresh, then sends, never interleaved.
+    assert runs == ["GET", "PATCH", "GET", "PATCH"]
+    assert len(cloud.patches()) == 4
+
+
+async def test_a_cancelled_command_frees_the_lock_and_is_never_resent(cloud, make_server):
+    """A client may cancel a tool call while a request hangs: the next command runs at
+    once, and the cancelled request is not sent again."""
+    cloud.patch_replies[STUDY_LAMP] = [HANG]
+    async with Client(make_server(timings=Timings())) as client:
+        task = asyncio.create_task(call(client, "turn_off", device="Study Lamp"))
+        await asyncio.wait_for(cloud.timeline.reached(patch_of(STUDY_LAMP, {"power": "OFF"})), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        result = await asyncio.wait_for(data(client, "turn_on", device="Den Fan"), 2)
+    assert result["devices"][0]["outcome"] == "accepted"
+    assert cloud.patches() == [(STUDY_LAMP, {"power": "OFF"}), (DEN_FAN, {"power": "ON"})]
 
 
 # --- logging ---------------------------------------------------------------------------
 
 
-async def test_a_command_logs_counts_and_the_live_connection_but_no_names(live, client, caplog):
-    live.scripts[DESK] = "silent"
+async def test_a_command_logs_counts_but_no_names(cloud, client, caplog):
+    cloud.patch_replies[SHELF] = [LOST]
     with caplog.at_level(logging.INFO, logger="leviton_mcp.server"):
         await data(client, "turn_off", kind="light", room="Study")
         await data(client, "turn_on", device="Porch Light")
     lines = [r.getMessage() for r in caplog.records if r.name == "leviton_mcp.server"]
     assert lines == [
         "Tool turn_off: called",
-        "Tool turn_off: ok (confirmed 2, unconfirmed 1; live connection opened)",
+        "Tool turn_off: ok (accepted 2, unknown 1)",
         "Tool turn_on: called",
-        "Tool turn_on: ok (refused_offline 1; live connection not needed)",
+        "Tool turn_on: ok (refused_offline 1)",
     ]
 
 
-async def test_a_command_uses_the_cached_token_throughout(cloud, live, client):
+async def test_a_command_uses_the_cached_token_throughout(cloud, client):
     await data(client, "turn_on", device="Study Lamp")
     assert {s.headers["authorization"] for s in cloud.sent} == {TOKEN}
-    assert FRESH_TOKEN not in str(live.sockets[0].received)
+
+
+# --- wording and requests across every outcome --------------------------------------------
+
+
+async def run_every_outcome(cloud, clock, client, monkeypatch) -> list[dict]:
+    """One command for each outcome, reason and flag."""
+    results = []
+
+    async def run(tool, **arguments):
+        results.append(await data(client, tool, **arguments))
+
+    await run("turn_on", device="Den Hearth")  # accepted, flame warning
+    await run("turn_on", device="Study Lamp")  # same_state
+    cloud.patch_replies[STUDY_LAMP] = [Answered(lambda record: {**record, "power": "ON"})]
+    await run("turn_off", device="Study Lamp")  # record_differs
+    cloud.patch_replies[DESK] = [NOT_JSON]
+    await run("turn_off", device="Study Desk Light")  # record_not_readable
+    cloud.patch_replies[DESK] = [LOST]
+    await run("turn_on", kind="light", room="Study")  # no_answer_from_cloud, not_sent
+    cloud.patch_replies[DEN_HEARTH] = [502]
+    await run("turn_on", device="Den Hearth")  # cloud_error
+    cloud.patch_replies[DESK] = [404]
+    await run("turn_off", kind="light", room="Study")  # cloud_refused
+    cloud.patch_replies[DEN_GLOBE] = [429]
+    await run("turn_on", device="Corner Globe", room="Den")  # rate_limited
+    cloud.patch_replies[SUNROOM_GLOBE] = [401]
+    await run("turn_on", device="Corner Globe", room="Sunroom")  # sign_in_rejected
+    cloud.level_leaves_off |= {DESK, SUNROOM_FAN}
+    cloud.switch(DESK)["power"] = "OFF"
+    cloud.patch_replies[DESK] = [200, 400]
+    await run("set_brightness", device="Study Desk Light", brightness=20)  # turned_on_refused
+    cloud.patch_replies[SUNROOM_FAN] = [200, httpx2.ConnectError]
+    await run("set_speed", device="Sunroom Fan", speed="low")  # turn_on_not_sent
+    cloud.patch_replies[SUNROOM_FAN] = [200, httpx2.ReadTimeout]
+    await run("set_speed", device="Sunroom Fan", speed="medium")  # unknown turn-on
+    await run("set_brightness", kind="light", room="Sunroom", brightness=50)  # refused_offline
+    await run("set_brightness", kind="light", room="Study", brightness=50)  # skipped
+    cloud.patch_replies[STUDY_LAMP] = [httpx2.ConnectError]
+    await run("turn_off", device="Study Lamp")  # could_not_connect
+    with monkeypatch.context() as narrowed:
+        narrowed.setattr(client_module, "MAX_BRIGHTNESS", 10)
+        await run("set_brightness", device="Study Lamp", brightness=60)  # not_sendable
+    expire_token_at(cloud, clock, FRESH_READ, httpx2.ReadTimeout)
+    await run("turn_on", device="Study Lamp")  # sign_in_failed
+    return results
+
+
+async def test_no_result_or_description_says_a_device_changed(cloud, clock, client, monkeypatch):
+    results = await run_every_outcome(cloud, clock, client, monkeypatch)
+    devices = [d for r in results for d in r["devices"]]
+    assert {d["outcome"] for d in devices} == {
+        "accepted", "unknown", "failed", "refused_offline", "skipped", "not_sent"}  # fmt: skip
+    assert {d.get("reason") for d in devices} == {
+        None, "record_differs", "record_not_readable", "no_answer_from_cloud", "cloud_error",
+        "cloud_refused", "rate_limited", "sign_in_rejected", "turned_on_refused",
+        "turn_on_not_sent", "cannot_dim", "sign_in_failed", "could_not_connect", "not_sendable",
+    }  # fmt: skip
+    assert {"same_state_note", "flame_warning"} <= {k for r in results for k in r}
+    descriptions = [t.description for t in await client.list_tools() if t.name in COMMAND_NAMES]
+    # turned_on_refused is the one reason that says what the cloud refused.
+    text = json.dumps(results).replace("turned_on_refused", "") + " ".join(descriptions)
+    for claim in ("confirmed", "unconfirmed", "turned_on", "succeeded"):
+        assert claim not in text.lower(), claim
+
+
+async def test_only_confirmed_requests_go_out_and_no_patch_twice(cloud, clock, client, monkeypatch):
+    await run_every_outcome(cloud, clock, client, monkeypatch)
+    for sent in cloud.sent:
+        assert is_confirmed(sent.method, sent.path), (sent.method, sent.path)
+        if sent.method == "PATCH":
+            assert is_confirmed_switch_body(sent.body) and sent.query == {}
+    assert {s.method for s in cloud.sent} == {"GET", "POST", "PATCH"}
+    # The fake also records, and the cloud fixture fails on, any PATCH sent twice to one
+    # switch with one body in a command.
