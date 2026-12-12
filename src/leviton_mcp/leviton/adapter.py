@@ -259,32 +259,30 @@ def _first_body(order: Instruction) -> dict[str, Any]:
     raise HomeError(errors.INTERNAL, "Unexpected internal error. See the server log.")
 
 
-def _recorded(body: Any, device: Device) -> Record | None:
-    """The record in the cloud's answer to a switch PATCH (the whole updated switch), or
-    None when the answer cannot be read. A dimmer's or fan's answer without a whole-number
-    ``brightness`` cannot be read: a missing value is not a different one."""
+def _answer(body: Any, device: Device) -> tuple[bool | None, Record | None]:
+    """What the cloud's answer to a switch PATCH (the whole updated switch) shows: whether
+    the device is on (None when that cannot be read), and the record (None when it
+    cannot be read). A dimmer's or fan's answer without a whole-number ``brightness``
+    shows the power but no readable record: a missing value is not a different one."""
     if not isinstance(body, dict) or body.get("power") not in ("ON", "OFF"):
-        return None
+        return None, None
     if "id" in body and str(body["id"]) != device.key:
-        return None
-    level = body.get("brightness")
-    whole = (
-        not isinstance(level, bool)
-        and isinstance(level, (int, float))
-        and math.isfinite(level)
-        and float(level).is_integer()
-    )
+        return None, None
     on = body["power"] == "ON"
     if device.control == "on_off":
-        return Record(on)
-    if not whole:
-        return None
+        return on, Record(on)
+    level = body.get("brightness")
+    if (
+        isinstance(level, bool)
+        or not isinstance(level, (int, float))
+        or not math.isfinite(level)
+        or not float(level).is_integer()
+    ):
+        return on, None
     if device.control == "dimmer":
-        return Record(on, brightness=int(level))
-    if device.control == "fan_speeds":
-        speed, exact = _speed(int(level))
-        return Record(on, speed=speed, speed_exact=exact)
-    return Record(on)
+        return on, Record(on, brightness=int(level))
+    speed, exact = _speed(int(level))
+    return on, Record(on, speed=speed, speed_exact=exact)
 
 
 # A refusal that stops the rest of a command, and why.
@@ -482,8 +480,9 @@ class MyLeviton:
         outcome. Returns why the rest of the command must stop, if it must.
 
         A brightness or speed is followed by "power on" only when the cloud's 200 answer
-        does not readably show the device on (confirmed live on the models tested: it
-        does). Nothing follows a request that was not answered 200.
+        does not readably show the device's power on, whatever it shows of the brightness
+        (confirmed live on the models tested: it does). Nothing follows a request that was
+        not answered 200.
         """
         level = plan.order.what in ("brightness", "speed")
         body = _first_body(plan.order)
@@ -496,11 +495,11 @@ class MyLeviton:
             return "no_answer_from_cloud"
         if sent.status != 200:
             return self._not_accepted(plan, sent.status, "cloud_refused")
-        record = _recorded(sent.body, plan.device)
+        on, record = _answer(sent.body, plan.device)
         plan.recorded = record or NOT_READABLE
         if level:
             plan.level_accepted = True
-            if record is None or not record.on:
+            if on is not True:  # decided by the answer's power alone
                 sent = await self._send_one(plan, dict(_POWER_ON), first_request)
                 if isinstance(sent, _Unsent):
                     plan.done("failed", "turn_on_not_sent")
@@ -510,7 +509,7 @@ class MyLeviton:
                     return "no_answer_from_cloud"
                 if sent.status != 200:
                     return self._not_accepted(plan, sent.status, "power_on_refused")
-                record = _recorded(sent.body, plan.device)
+                _, record = _answer(sent.body, plan.device)
                 plan.recorded = record or NOT_READABLE
         if record is None:
             plan.done("accepted", "record_not_readable")

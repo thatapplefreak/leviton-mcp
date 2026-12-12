@@ -76,12 +76,20 @@ COULD_NOT_CONNECT_NOTE = (
     "The home's or the server's internet connection may be down: tell the owner."
 )
 OFFLINE_NOTE = "The cloud shows these devices offline, so nothing was sent to them."
-ANSWER_NOT_UNDERSTOOD_NOTE = (
-    "For the devices unknown with answer_not_understood, the cloud answered a request with a "
-    "status this server does not understand (see http_status), so whether it was applied is "
-    "not known. Read the device's state with list_devices before sending another command, "
-    "and tell the owner. Do not resend on your own."
+UNKNOWN_NOTE_ALL = (
+    "For the devices marked unknown, a request was sent but the cloud did not answer it "
+    "(no_answer_from_cloud), answered with an error of its own (cloud_error), or answered "
+    "with a status this server does not understand (answer_not_understood, see "
+    "http_status), so whether it was applied is not known. list_devices shows whether the "
+    "cloud recorded it: read it before sending another command, and tell the owner. Do not "
+    "resend on your own."
 )
+
+
+LEVEL_COMMANDS = [  # to devices that are off
+    ("set_brightness", {"device": "Study Desk Light", "brightness": 40}, DESK, {"brightness": 40}),
+    ("set_speed", {"device": "Sunroom Fan", "speed": "low"}, SUNROOM_FAN, {"brightness": 25}),
+]
 
 
 @pytest.fixture(autouse=True)
@@ -619,6 +627,35 @@ async def test_an_answer_without_a_whole_number_level_cannot_be_read(
     assert notes(result) == {"accepted_note", "same_state_note", "record_not_readable_note"}
 
 
+@pytest.mark.parametrize(("tool", "arguments", "switch_id", "body"), LEVEL_COMMANDS)
+@pytest.mark.parametrize("brightness", ["absent", None, 40.5])
+async def test_an_answer_showing_on_without_a_level_needs_no_power_on(
+    cloud, client, tool, arguments, switch_id, body, brightness
+):
+    """C5: the follow-up is decided by the answer's power alone."""
+
+    def answer(record):
+        record = {**record, "power": "ON"}
+        if brightness == "absent":
+            return {k: v for k, v in record.items() if k != "brightness"}
+        return {**record, "brightness": brightness}
+
+    cloud.patch_replies[switch_id] = [Answered(answer)]
+    result = await data(client, tool, **arguments)
+    assert cloud.patches() == [(switch_id, body)]
+    assert records(result) == [("accepted", "record_not_readable", None)]
+
+
+@pytest.mark.parametrize(("tool", "arguments", "switch_id", "body"), LEVEL_COMMANDS)
+async def test_an_answer_showing_off_without_a_level_gets_power_on(
+    cloud, client, tool, arguments, switch_id, body
+):
+    cloud.patch_replies[switch_id] = [Answered(lambda record: {"id": record["id"], "power": "OFF"})]
+    result = await data(client, tool, **arguments)
+    assert cloud.patches() == [(switch_id, body), (switch_id, {"power": "ON"})]
+    assert records(result)[0][:2] == ("accepted", None)
+
+
 async def test_an_on_off_answer_needs_no_level(cloud, client):
     cloud.patch_replies[SHELF] = [
         Answered(lambda record: {k: v for k, v in record.items() if k != "brightness"})
@@ -637,18 +674,12 @@ async def test_an_answer_with_another_success_or_redirect_status_is_unknown(clou
     assert (desk["outcome"], desk["reason"], desk["http_status"]) == (
         "unknown", "answer_not_understood", status)  # fmt: skip
     assert [d["outcome"] for d in rest] == ["not_sent", "not_sent"]
-    assert result["answer_not_understood_note"] == ANSWER_NOT_UNDERSTOOD_NOTE
+    assert result["unknown_note"] == UNKNOWN_NOTE_ALL
     assert result["not_sent_note"] == (
         "The cloud gave an answer this server does not understand, so nothing was sent to the "
         "devices marked not_sent."
     )
-    assert notes(result) == {"unknown_note", "answer_not_understood_note", "not_sent_note"}
-
-
-LEVEL_COMMANDS = [
-    ("set_brightness", {"device": "Study Desk Light", "brightness": 40}, DESK, {"brightness": 40}),
-    ("set_speed", {"device": "Sunroom Fan", "speed": "low"}, SUNROOM_FAN, {"brightness": 25}),
-]
+    assert notes(result) == {"unknown_note", "not_sent_note"}
 
 
 @pytest.mark.parametrize(("tool", "arguments", "switch_id", "body"), LEVEL_COMMANDS)

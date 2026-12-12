@@ -73,11 +73,13 @@ UNKNOWN_NOTE = (  # unknown
     "it was applied is not known. list_devices shows whether the cloud recorded it: read it "
     "before sending another command, and tell the owner. Do not resend on your own."
 )
-ANSWER_NOT_UNDERSTOOD_NOTE = (  # answer_not_understood
-    "For the devices unknown with answer_not_understood, the cloud answered a request with a "
-    "status this server does not understand (see http_status), so whether it was applied is "
-    "not known. Read the device's state with list_devices before sending another command, "
-    "and tell the owner. Do not resend on your own."
+UNKNOWN_NOTE_ALL = (  # unknown, when answer_not_understood occurred
+    "For the devices marked unknown, a request was sent but the cloud did not answer it "
+    "(no_answer_from_cloud), answered with an error of its own (cloud_error), or answered "
+    "with a status this server does not understand (answer_not_understood, see "
+    "http_status), so whether it was applied is not known. list_devices shows whether the "
+    "cloud recorded it: read it before sending another command, and tell the owner. Do not "
+    "resend on your own."
 )
 COULD_NOT_CONNECT_NOTE = (  # could_not_connect
     "The server could not connect to the cloud, so the request that failed to connect was "
@@ -447,9 +449,9 @@ def _result(
     if "record_not_readable" in reasons:
         result["record_not_readable_note"] = RECORD_NOT_READABLE_NOTE
     if "unknown" in counts:
-        result["unknown_note"] = UNKNOWN_NOTE
-    if "answer_not_understood" in reasons:
-        result["answer_not_understood_note"] = ANSWER_NOT_UNDERSTOOD_NOTE
+        result["unknown_note"] = (
+            UNKNOWN_NOTE_ALL if "answer_not_understood" in reasons else UNKNOWN_NOTE
+        )
     if "could_not_connect" in reasons or stopped_by == "could_not_connect":
         result["could_not_connect_note"] = COULD_NOT_CONNECT_NOTE
     if "refused_offline" in counts:
