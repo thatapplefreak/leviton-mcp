@@ -214,9 +214,9 @@ ever resent.
 What is sent to each device:
 
 - `turn_on` and `turn_off`: one request, power on or off.
-- `set_brightness` and `set_speed`: the brightness (or the speed's level) first. If
-  the cloud's answer shows the device on, nothing more is sent: on the two models
-  tested, that one request records a device that was off as on at the new level. If
+- `set_brightness` and `set_speed`: the brightness or speed first. If the cloud's
+  answer shows the device on, nothing more is sent: on the two models tested, that
+  one request records a device that was off as on at the new brightness or speed. If
   the answer shows it off, or cannot be read, one "power on" request follows, so a
   model that behaves differently still gets it. Nothing follows a request the cloud
   did not accept.
@@ -227,12 +227,12 @@ Each device in the result has one outcome:
 
 | Outcome | |
 |---|---|
-| `accepted` | The cloud accepted every request sent for the device. `record_differs`: its answer records a different state from the one asked for. `record_not_readable`: its answer could not be read. |
-| `unknown` | A request was sent but the cloud did not answer it (`no_answer_from_cloud`), or answered with an error of its own (`cloud_error`, with the HTTP status). Whether it was applied is not known: read the device's state before sending another command. |
-| `failed` | The cloud refused a request (`cloud_refused` with the HTTP status, `rate_limited`, `sign_in_rejected`), or accepted the brightness or speed and then refused the request to turn the device on (`turned_on_refused`), or that request could not be sent (`turn_on_not_sent`). |
+| `accepted` | The cloud accepted every request sent for the device. `record_differs`: its answer records a different state from the one asked for. `record_not_readable`: its answer could not be read, or gave no whole-number brightness or speed. |
+| `unknown` | A request was sent but the cloud did not answer it (`no_answer_from_cloud`), answered with an error of its own (`cloud_error`, with the HTTP status), or answered with another status this server does not understand, such as 202, 204 or a redirect (`answer_not_understood`, with the HTTP status). Whether it was applied is not known: read the device's state before sending another command. |
+| `failed` | The cloud refused a request (`cloud_refused` with the HTTP status, `rate_limited`, `sign_in_rejected`), or accepted the brightness or speed and then refused the request to turn the device on (`power_on_refused`), or that request could not be sent (`turn_on_not_sent`). |
 | `refused_offline` | The cloud shows the device offline; nothing was sent. |
 | `skipped` | The command does not apply to this device in a kind target (`cannot_dim`, `no_speeds`); nothing was sent. |
-| `not_sent` | Nothing was sent to this device: an earlier request was rate limited, rejected for its sign-in, unanswered or answered with a server error, so the rest were left alone; or the server could not sign in to send its request (`sign_in_failed`), could not connect to the cloud (`could_not_connect`: nothing changed, and the rest are left alone too), or refused to send it itself (`not_sendable`). |
+| `not_sent` | Nothing was sent to this device: an earlier request was rate limited, rejected for its sign-in, unanswered, answered with a server error or answered in a way this server does not understand, so the rest were left alone; or the server could not sign in to send its request (`sign_in_failed`), could not connect to the cloud (`could_not_connect`: nothing changed, and the rest are left alone too), or refused to send it itself (`not_sendable`). |
 
 Each device also shows `before`, its state as the fresh read recorded it, and, when
 the cloud accepted a request for it, `recorded`: the state the cloud's answer
@@ -335,9 +335,13 @@ Tests drive the real MCP tools through FastMCP's in-memory client, with My
 Leviton's HTTP replaced by canned, invented replies. The fake records any request
 outside the confirmed list, and any request sent twice to one device in a command,
 and the test fails at teardown even when the server turned it into an error result.
-Any attempt to open a websocket fails the test too. Never put a real device, room,
-panel or circuit name, an ID, a reading, a login or a token in an issue, a pull
-request or a test.
+A fixture replaces socket connections, host name lookups and the websocket library's
+connect functions for every test: each attempt fails at once and is recorded, and
+any recorded attempt fails the test at teardown, so one the code swallows is still
+caught. A connect function imported before the fixture runs is not replaced, but it
+cannot reach a host without a lookup or a socket, which are. Never put a real
+device, room, panel or circuit name, an ID, a reading, a login or a token in an
+issue, a pull request or a test.
 
 ## Live checks
 
@@ -350,7 +354,7 @@ What remains to be seen against the real home, from the spec in
   it cannot show that a command was applied. This led to
   [ADR 0004](docs/adr/0004-report-cloud-acceptance-without-waiting.md).
 - A brightness to a dimmable light that is off, and a speed to a fan that is off: the
-  cloud records it on at the new level from that one request. What the light or fan
+  cloud records it on at the new brightness or speed from that one request. What the light or fan
   physically did was not watched.
 - A brightness at either end of a light's range is accepted and stored (not watched).
 - A request matching the current state is answered 200, with no device message.

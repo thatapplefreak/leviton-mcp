@@ -261,7 +261,8 @@ def _first_body(order: Instruction) -> dict[str, Any]:
 
 def _recorded(body: Any, device: Device) -> Record | None:
     """The record in the cloud's answer to a switch PATCH (the whole updated switch), or
-    None when the answer cannot be read."""
+    None when the answer cannot be read. A dimmer's or fan's answer without a whole-number
+    ``brightness`` cannot be read: a missing value is not a different one."""
     if not isinstance(body, dict) or body.get("power") not in ("ON", "OFF"):
         return None
     if "id" in body and str(body["id"]) != device.key:
@@ -274,8 +275,10 @@ def _recorded(body: Any, device: Device) -> Record | None:
         and float(level).is_integer()
     )
     on = body["power"] == "ON"
-    if not whole:
+    if device.control == "on_off":
         return Record(on)
+    if not whole:
+        return None
     if device.control == "dimmer":
         return Record(on, brightness=int(level))
     if device.control == "fan_speeds":
@@ -492,7 +495,7 @@ class MyLeviton:
             plan.done("unknown", "no_answer_from_cloud")
             return "no_answer_from_cloud"
         if sent.status != 200:
-            return self._refused(plan, sent.status, "cloud_refused")
+            return self._not_accepted(plan, sent.status, "cloud_refused")
         record = _recorded(sent.body, plan.device)
         plan.recorded = record or NOT_READABLE
         if level:
@@ -506,7 +509,7 @@ class MyLeviton:
                     plan.done("unknown", "no_answer_from_cloud")
                     return "no_answer_from_cloud"
                 if sent.status != 200:
-                    return self._refused(plan, sent.status, "turned_on_refused")
+                    return self._not_accepted(plan, sent.status, "power_on_refused")
                 record = _recorded(sent.body, plan.device)
                 plan.recorded = record or NOT_READABLE
         if record is None:
@@ -518,17 +521,20 @@ class MyLeviton:
         return None
 
     @staticmethod
-    def _refused(plan: _Sending, status: int, refusal: str) -> str | None:
-        """A request the cloud answered with a status other than 200."""
+    def _not_accepted(plan: _Sending, status: int, refusal: str) -> str | None:
+        """A request the cloud answered with a status other than 200. Only a 4xx is a
+        refusal; after anything else the request may have been applied."""
         _LOGGER.warning("My Leviton answered a command request with HTTP %d", status)
-        if status >= 500:
-            # A gateway error does not show that nothing was applied.
-            plan.done("unknown", "cloud_error", status)
-            return "cloud_error"
-        stop = _STOPPING.get(status)
-        reason = refusal if refusal == "turned_on_refused" else stop or refusal
-        plan.done("failed", reason, status)
-        return stop
+        if 400 <= status <= 499:
+            stop = _STOPPING.get(status)
+            reason = refusal if refusal == "power_on_refused" else stop or refusal
+            plan.done("failed", reason, status)
+            return stop
+        # A gateway error does not show that nothing was applied, and a 202, 204 or
+        # redirect may mean it was.
+        reason = "cloud_error" if status >= 500 else "answer_not_understood"
+        plan.done("unknown", reason, status)
+        return reason
 
     async def _send_one(
         self, plan: _Sending, body: dict[str, Any], first_request: Callable[[], None]

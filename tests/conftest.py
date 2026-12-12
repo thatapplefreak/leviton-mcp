@@ -35,27 +35,32 @@ WEBSOCKET_CONNECTS = {
 }
 
 
-class WebsocketAttempts(list):
-    """Every attempt to open a websocket during a test. Any attempt fails the test."""
+class NetworkAttempts(list):
+    """Every attempt to reach the network during a test: a socket connection, a name
+    lookup or a websocket. Each fails at once, and any attempt fails the test at teardown,
+    so one the code under test swallows is still caught."""
 
 
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
     """Fail loudly if anything tries to open a real connection, or any websocket."""
+    attempts = NetworkAttempts()
 
-    def refuse(*args, **kwargs):
-        raise AssertionError("tests must not open network connections")
+    def refuser(kind: str, message: str):
+        def refuse(*args, **kwargs):
+            target = args[1] if kind == "socket" and len(args) > 1 else args[0] if args else None
+            attempts.append((kind, target if kind != "socket" else repr(target)))
+            raise AssertionError(message)
 
+        return refuse
+
+    refuse = refuser("socket", "tests must not open network connections")
     monkeypatch.setattr(socket.socket, "connect", refuse)
     monkeypatch.setattr(socket.socket, "connect_ex", refuse)
-    monkeypatch.setattr(socket, "getaddrinfo", refuse)
-
-    attempts = WebsocketAttempts()
-
-    def refuse_websocket(*args, **kwargs):
-        attempts.append(args[0] if args else kwargs.get("uri"))
-        raise AssertionError("nothing in this server may open a websocket")
-
+    monkeypatch.setattr(
+        socket, "getaddrinfo", refuser("name lookup", "tests must not look up host names")
+    )
+    refuse_websocket = refuser("websocket", "nothing in this server may open a websocket")
     for name, functions in WEBSOCKET_CONNECTS.items():
         try:
             with warnings.catch_warnings():
@@ -67,7 +72,7 @@ def no_network(monkeypatch):
             if hasattr(module, function):
                 monkeypatch.setattr(module, function, refuse_websocket)
     yield attempts
-    assert list(attempts) == [], f"a websocket was opened: {list(attempts)}"
+    assert list(attempts) == [], f"the network was reached for: {list(attempts)}"
 
 
 class FakeClock:

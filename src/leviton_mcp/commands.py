@@ -73,6 +73,12 @@ UNKNOWN_NOTE = (  # unknown
     "it was applied is not known. list_devices shows whether the cloud recorded it: read it "
     "before sending another command, and tell the owner. Do not resend on your own."
 )
+ANSWER_NOT_UNDERSTOOD_NOTE = (  # answer_not_understood
+    "For the devices unknown with answer_not_understood, the cloud answered a request with a "
+    "status this server does not understand (see http_status), so whether it was applied is "
+    "not known. Read the device's state with list_devices before sending another command, "
+    "and tell the owner. Do not resend on your own."
+)
 COULD_NOT_CONNECT_NOTE = (  # could_not_connect
     "The server could not connect to the cloud, so the request that failed to connect was "
     "not sent and changed nothing, and nothing was sent to the devices marked not_sent. "
@@ -84,6 +90,7 @@ NOT_SENT_NOTES = {
     "sign_in_rejected": "The cloud rejected the sign-in for a request",
     "no_answer_from_cloud": "The cloud did not answer a request",
     "cloud_error": "The cloud answered a request with an error of its own",
+    "answer_not_understood": "The cloud gave an answer this server does not understand",
     "sign_in_failed": "The server could not sign in to send a request",
     "could_not_connect": "The server could not connect to the cloud",
     "not_sendable": "The server could not send a request (see the server log)",
@@ -91,7 +98,7 @@ NOT_SENT_NOTES = {
 # The per-device notes when the brightness or speed was accepted and the request to turn
 # the device on then was not.
 TURN_ON_NOTES = {
-    "turned_on_refused": "The cloud accepted the {level}, but refused the request to turn "
+    "power_on_refused": "The cloud accepted the {level}, but refused the request to turn "
     "the device on.",
     "turn_on_not_sent": "The cloud accepted the {level}, but the request to turn the device "
     "on could not be sent.",
@@ -441,6 +448,8 @@ def _result(
         result["record_not_readable_note"] = RECORD_NOT_READABLE_NOTE
     if "unknown" in counts:
         result["unknown_note"] = UNKNOWN_NOTE
+    if "answer_not_understood" in reasons:
+        result["answer_not_understood_note"] = ANSWER_NOT_UNDERSTOOD_NOTE
     if "could_not_connect" in reasons or stopped_by == "could_not_connect":
         result["could_not_connect_note"] = COULD_NOT_CONNECT_NOTE
     if "refused_offline" in counts:

@@ -1,13 +1,16 @@
 """What every client sees: the tool list, the requests that go out, and what is scrubbed."""
 
+import contextlib
 import importlib
 import json
 import logging
 import re
+import socket
 
 import httpx2
 import pytest
 from fastmcp import Client
+from websockets.asyncio.client import connect as EARLY_CONNECT  # noqa: N812 (before the fixture)
 
 from leviton_mcp import redact as redact_module
 from leviton_mcp.errors import HomeError
@@ -422,5 +425,25 @@ def test_any_websocket_attempt_is_caught(no_network, module):
     and the fixture then fails the test at teardown."""
     with pytest.raises(AssertionError, match="may open a websocket"):
         importlib.import_module(module).connect("wss://socket.example.invalid")
-    assert no_network == ["wss://socket.example.invalid"]
+    assert no_network == [("websocket", "wss://socket.example.invalid")]
     no_network.clear()  # expected here, so that teardown passes
+
+
+async def test_a_swallowed_attempt_through_an_early_import_is_still_caught(no_network):
+    """A connect function imported before the fixture ran is not replaced, but it still has
+    to look up the host or open a socket: that is recorded even when the error is
+    swallowed, so the test fails at teardown."""
+    try:
+        async with EARLY_CONNECT("wss://socket.example.invalid", open_timeout=1):
+            pass
+    except Exception:  # noqa: S110 (swallowed on purpose: the record must survive it)
+        pass
+    assert ("name lookup", "socket.example.invalid") in no_network
+    no_network.clear()  # expected here, so that teardown passes
+
+
+async def test_a_swallowed_socket_connection_is_still_caught(no_network):
+    with contextlib.suppress(Exception):
+        socket.create_connection(("192.0.2.1", 443), timeout=0.1)
+    assert no_network and no_network[0][0] in ("socket", "name lookup")
+    no_network.clear()
