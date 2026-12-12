@@ -1,0 +1,148 @@
+"""The HTTP client for My Leviton. It can send only the confirmed requests.
+
+Every request is checked against the list below before it is handed to the
+transport, and anything else is refused without touching the network. The list
+holds only requests marked confirmed (✅) in ``research/API.md``: the one login
+POST and a handful of GETs. No PATCH exists here, so this client cannot send a
+command or switch a panel into live mode.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+import httpx2
+
+from leviton_mcp import errors
+from leviton_mcp.errors import HomeError
+
+_LOGGER = logging.getLogger(__name__)
+
+BASE_URL = "https://my.leviton.com/api"
+TIMEOUT_SECONDS = 30.0
+# The same headers the confirmed probe calls sent.
+_HEADERS = {"Accept": "application/json", "User-Agent": "Mozilla/5.0"}
+
+_ID = r"[A-Za-z0-9_-]+"
+
+
+@dataclass(frozen=True)
+class _Allowed:
+    method: str
+    path: re.Pattern[str]
+    query: frozenset[str]  # exactly these query parameters
+
+
+def _allow(method: str, path: str, *query: str) -> _Allowed:
+    return _Allowed(method, re.compile(path), frozenset(query))
+
+
+def _energy(view: str, date_parameter: str) -> _Allowed:
+    return _allow(
+        "GET",
+        rf"/Residences/getAllEnergyConsumptionFor{view}",
+        "id",
+        date_parameter,
+        "timezone",
+        "access_token",
+    )
+
+
+ALLOWED = (
+    _allow("POST", r"/Person/login", "include"),
+    _allow("GET", rf"/Person/{_ID}/residentialPermissions"),
+    _allow("GET", rf"/ResidentialAccounts/{_ID}/residences"),
+    _allow("GET", rf"/Residences/{_ID}/iotSwitches"),
+    _allow("GET", rf"/Residences/{_ID}/residentialRooms"),
+    _allow("GET", rf"/Residences/{_ID}/iotWhems"),
+    _allow("GET", rf"/IotWhems/{_ID}/residentialBreakers"),
+    _allow("GET", rf"/IotWhems/{_ID}/iotCts"),
+    _energy("Day", "startDay"),
+    _energy("Week", "startDay"),
+    _energy("Month", "billingDayInMonth"),
+    _energy("Year", "billingDayInEndMonth"),
+)
+_LOGIN_QUERY = {"include": "user"}
+_LOGIN_BODY_KEYS = frozenset({"email", "password"})
+
+
+@dataclass(frozen=True)
+class Reply:
+    status: int
+    body: Any  # parsed JSON, or None when the answer was not JSON
+
+
+def _refuse(method: str, path: str) -> HomeError:
+    # The path can hold IDs; only the method reaches the log.
+    _LOGGER.error("Refused to send an unconfirmed %s request", method)
+    return HomeError(
+        errors.INTERNAL, "The server refused to send a request that is not on its confirmed list."
+    )
+
+
+def check_allowed(
+    method: str, path: str, query: Mapping[str, str], body: Mapping[str, Any] | None
+) -> None:
+    """Raise unless this exact request shape is on the confirmed list."""
+    rule = next(
+        (r for r in ALLOWED if r.method == method and r.path.fullmatch(path)),
+        None,
+    )
+    if rule is None or set(query) != rule.query:
+        raise _refuse(method, path)
+    if method == "POST":
+        if dict(query) != _LOGIN_QUERY or body is None or set(body) != _LOGIN_BODY_KEYS:
+            raise _refuse(method, path)
+    elif body is not None:
+        raise _refuse(method, path)
+
+
+class LevitonHttp:
+    """Sends confirmed requests to My Leviton and returns status and parsed JSON."""
+
+    def __init__(self, transport: httpx2.AsyncBaseTransport | None = None) -> None:
+        self._client = httpx2.AsyncClient(
+            base_url=BASE_URL,
+            transport=transport,
+            timeout=TIMEOUT_SECONDS,
+            follow_redirects=False,
+            trust_env=False,
+        )
+
+    async def send(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: Mapping[str, str] | None = None,
+        token: str | None = None,
+        body: Mapping[str, Any] | None = None,
+    ) -> Reply:
+        query = dict(query or {})
+        check_allowed(method, path, query, body)
+        headers = dict(_HEADERS)
+        if token is not None:
+            headers["Authorization"] = token  # the raw token, no "Bearer"
+        try:
+            response = await self._client.request(
+                method, path, params=query or None, headers=headers, json=body
+            )
+        except httpx2.TimeoutException:
+            raise HomeError(errors.TIMEOUT, "My Leviton did not answer in time.") from None
+        except httpx2.HTTPError as exc:
+            _LOGGER.warning("My Leviton could not be reached (%s)", type(exc).__name__)
+            raise HomeError(
+                errors.SERVICE_UNAVAILABLE, "My Leviton could not be reached."
+            ) from None
+        try:
+            parsed = response.json() if response.content else None
+        except ValueError:
+            parsed = None
+        return Reply(response.status_code, parsed)
+
+    async def close(self) -> None:
+        await self._client.aclose()

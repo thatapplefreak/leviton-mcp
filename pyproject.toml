@@ -1,0 +1,51 @@
+[project]
+name = "leviton-mcp"
+version = "0.1.0"
+description = "MCP server for the lights, fans, appliances and energy use of one home, through My Leviton"
+readme = "README.md"
+requires-python = ">=3.14"
+keywords = ["mcp", "model-context-protocol", "leviton", "my-leviton", "fastmcp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Home Automation",
+]
+dependencies = [
+    "fastmcp>=4.2.9",
+    "httpx2>=2.18.1",  # already a FastMCP dependency; used directly for My Leviton
+]
+
+[project.scripts]
+leviton-mcp = "leviton_mcp.server:main"
+
+[build-system]
+requires = ["uv_build>=0.13.12,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.6",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+norecursedirs = ["research"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+extend-exclude = ["research"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "ASYNC"]
+ignore = ["S603", "S607"]  # `op read` is run with a fixed argv, no shell
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106"]

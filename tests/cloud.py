@@ -1,0 +1,332 @@
+"""A canned My Leviton cloud for tests: invented, brand-shaped replies.
+
+Field names follow the confirmed responses in ``research/API.md``. Every name, ID
+and reading here is made up. The fake records every request and fails the test on
+any request that is not on the confirmed list, or that it has no reply for.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx2
+
+TOKEN = "tok-" + "a1b2c3d4" * 7  # invented, 60 characters
+FRESH_TOKEN = "tok-" + "f0e1d2c3" * 7
+USER_ID = "00000000-1111-2222-3333-444444444444"
+ACCOUNT_ID = 3101
+RESIDENCE_ID = 4101
+TIME_ZONE = "America/Denver"
+RATE = 0.16
+HOUSE_HUB = "1000_AAAA_0001"
+BARN_HUB = "1000_AAAA_0002"
+EMAIL = "owner@example.com"
+PASSWORD = "not-the-real-password"
+
+# The confirmed requests, and nothing else (spec: "Requests the server may send").
+ALLOWED = [
+    ("POST", r"/api/Person/login"),
+    ("GET", r"/api/Person/[^/]+/residentialPermissions"),
+    ("GET", r"/api/ResidentialAccounts/[^/]+/residences"),
+    ("GET", r"/api/Residences/[^/]+/iotSwitches"),
+    ("GET", r"/api/Residences/[^/]+/residentialRooms"),
+    ("GET", r"/api/Residences/[^/]+/iotWhems"),
+    ("GET", r"/api/IotWhems/[^/]+/residentialBreakers"),
+    ("GET", r"/api/IotWhems/[^/]+/iotCts"),
+    ("GET", r"/api/Residences/getAllEnergyConsumptionFor(Day|Week|Month|Year)"),
+]
+
+
+def login_response(token: str = TOKEN, created: str = "2026-03-09T15:00:00.000Z") -> dict:
+    """The whole login response, as the research probe caches it."""
+    return {
+        "id": token,
+        "ttl": 5_184_000,
+        "created": created,
+        "userId": USER_ID,
+        "user": {"id": USER_ID, "email": EMAIL, "firstName": "Pat", "useTwoFactor": False},
+    }
+
+
+def switch(
+    switch_id: int,
+    name: str,
+    model: str,
+    icon: str | None,
+    room_id: int | None,
+    *,
+    power: str = "OFF",
+    brightness: int = 100,
+    min_level: int = 1,
+    max_level: int = 100,
+    connected: bool = True,
+    deleted: bool = False,
+) -> dict:
+    return {
+        "id": switch_id,
+        "name": name,
+        "model": model,
+        "serial": f"SER{switch_id:07d}",
+        "mac": f"00:00:5E:00:53:{switch_id % 256:02X}",
+        "localIP": f"192.0.2.{switch_id % 250}",
+        "connected": connected,
+        "power": power,
+        "brightness": brightness,
+        "minLevel": min_level,
+        "maxLevel": max_level,
+        "canSetLevel": model != "D215S",
+        "customType": icon,
+        "residentialRoomId": room_id,
+        "residenceId": RESIDENCE_ID,
+        "rssi": -50,
+        "deleted": deleted,
+        "lastUpdated": "2026-03-10T15:00:00.000Z",
+    }
+
+
+def rooms() -> list[dict]:
+    return [
+        {"id": 11, "name": "Study", "residenceId": RESIDENCE_ID, "motionOccupied": False},
+        {"id": 12, "name": "Den", "residenceId": RESIDENCE_ID, "motionOccupied": False},
+        {"id": 13, "name": "Sunroom", "residenceId": RESIDENCE_ID, "motionOccupied": False},
+    ]
+
+
+def switches() -> list[dict]:
+    return [
+        switch(201, "Study Lamp", "D26HD", "table-lamp", 11, power="ON", brightness=40,
+               min_level=10, max_level=90),
+        switch(202, "Den Fan", "D24SF", "ceiling-fan", 12, power="ON", brightness=50,
+               min_level=25),
+        switch(203, "Den Hearth", "D215S", "switch", 12),
+        switch(204, "Porch Light", "D215S", "sconce-outdoor", 13, connected=False),
+    ]  # fmt: skip
+
+
+def breaker(
+    breaker_id: str,
+    name: str,
+    model: str,
+    position: int,
+    poles: int,
+    amps: int,
+    power: int | None,
+    power2: int | None,
+    hub: str,
+) -> dict:
+    return {
+        "id": breaker_id,
+        "name": name,
+        "model": model,
+        "position": position,
+        "poles": poles,
+        "currentRating": amps,
+        "power": power,
+        "power2": power2,
+        "rmsCurrent": 0,
+        "rmsCurrent2": 0,
+        "iotWhemId": hub,
+        "serialNumber": f"SN-{breaker_id}",
+        "lastUpdated": "2026-01-01T00:00:00.000Z",
+    }
+
+
+def hubs() -> list[dict]:
+    return [
+        {"id": HOUSE_HUB, "name": "House Panel", "model": "LWHEM", "connected": True,
+         "localIP": "192.0.2.10", "residentialRoomId": 11},
+        {"id": BARN_HUB, "name": "Barn Panel", "model": "LWHEM", "connected": True,
+         "localIP": "192.0.2.11", "residentialRoomId": 13},
+    ]  # fmt: skip
+
+
+def breakers() -> dict[str, list[dict]]:
+    return {
+        HOUSE_HUB: [
+            breaker("b-11", "Water Heater", "LB120-DST", 3, 1, 20, 4, 0, HOUSE_HUB),
+            breaker("b-10", "Heat Pump", "LB230-GST", 1, 2, 30, 1510, 1490, HOUSE_HUB),
+            breaker("b-12", "Dryer", "NONE-2", 5, 2, 30, 77, 12, HOUSE_HUB),  # stray numbers
+            breaker("b-13", "", "NONE-1", 7, 1, 15, None, None, HOUSE_HUB),
+        ],
+        BARN_HUB: [
+            breaker("b-20", "Well Pump", "LB120-DST", 2, 1, 20, 640, None, BARN_HUB),
+        ],
+    }
+
+
+def cts() -> dict[str, list[dict]]:
+    return {
+        HOUSE_HUB: [
+            {"id": 31, "channel": 1, "usageType": "GRID_POWER", "activePower": 1200.4,
+             "activePower2": 830.3, "iotWhemId": HOUSE_HUB},
+            {"id": 32, "channel": 2, "usageType": "SUB_PANEL", "activePower": 640.0,
+             "activePower2": 0.0, "iotWhemId": HOUSE_HUB},
+            {"id": 33, "channel": 3, "usageType": "NOT_USED", "activePower": 0,
+             "activePower2": 0, "iotWhemId": HOUSE_HUB},
+        ],
+        BARN_HUB: [
+            {"id": 34, "channel": 1, "usageType": "NOT_USED", "activePower": 3.0,
+             "activePower2": 0, "iotWhemId": BARN_HUB},
+        ],
+    }  # fmt: skip
+
+
+def row(index: int, timestamp: str, kwh: float, cost: float) -> dict:
+    return {
+        "x": index,
+        "timestamp": timestamp,
+        "energyConsumption": kwh,
+        "energyImport": 0,
+        "total": kwh,
+        "totalCost": cost,
+    }
+
+
+def hourly(day: str, values: list[float]) -> list[dict]:
+    return [
+        row(hour + 1, f"{day} {hour:02d}:00:00.000000000", kwh, round(kwh * RATE, 4))
+        for hour, kwh in enumerate(values)
+    ]
+
+
+def daily(days: list[str], values: list[float], *, with_time: bool = True) -> list[dict]:
+    suffix = " 00:00:00.000000000" if with_time else ""
+    return [
+        row(i + 1, f"{day}{suffix}", kwh, round(kwh * RATE, 4))
+        for i, (day, kwh) in enumerate(zip(days, values, strict=True))
+    ]
+
+
+def energy(rows_for: Any) -> dict:
+    """An energy answer. *rows_for(scale)* gives the rows; each part is scaled differently."""
+    return {
+        "totals": rows_for(1.0),
+        HOUSE_HUB: {
+            "totals": rows_for(0.8),
+            "residentialBreakers": {"1": rows_for(0.5), "3": rows_for(0.1), "5": rows_for(0)},
+            "iotCts": {"1": rows_for(1.0)},
+        },
+        BARN_HUB: {
+            "totals": rows_for(0.2),
+            "residentialBreakers": {"2": rows_for(0.2)},
+            "iotCts": {"1": rows_for(0)},
+        },
+        "SER0000201": {"totals": rows_for(0)},
+    }
+
+
+@dataclass
+class Sent:
+    method: str
+    path: str
+    query: dict[str, str]
+    headers: dict[str, str]
+    body: Any
+
+
+@dataclass
+class FakeCloud:
+    """Canned replies keyed by method and path, with per-test overrides."""
+
+    switches: list[dict] = field(default_factory=switches)
+    rooms: list[dict] = field(default_factory=rooms)
+    hubs: list[dict] = field(default_factory=hubs)
+    breakers: dict[str, list[dict]] = field(default_factory=breakers)
+    cts: dict[str, list[dict]] = field(default_factory=cts)
+    residences: list[dict] = field(
+        default_factory=lambda: [
+            {
+                "id": RESIDENCE_ID,
+                "name": "Home",
+                "residentialAccountId": ACCOUNT_ID,
+                "timezone": {"id": TIME_ZONE, "name": "Mountain Standard Time"},
+                "energyCost": RATE,
+                "billingDay": 1,
+                "street": "1 Example Lane",
+                "postcode": "00000",
+                "geopoint": {"lat": 0.0, "lng": 0.0},
+            }
+        ]
+    )
+    permissions: list[dict] = field(
+        default_factory=lambda: [
+            {"id": 51, "residentialAccountId": ACCOUNT_ID, "access": "owner", "personId": USER_ID}
+        ]
+    )
+    energy: dict[str, Any] = field(default_factory=dict)  # view name -> answer (status, body)
+    login_replies: list[tuple[int, Any]] = field(default_factory=list)
+    valid_tokens: set[str] = field(default_factory=lambda: {TOKEN, FRESH_TOKEN})
+    accept_new_tokens: bool = True  # a token from a successful login is accepted
+    overrides: dict[tuple[str, str], tuple[int, Any]] = field(default_factory=dict)
+    sent: list[Sent] = field(default_factory=list)
+    fail: Any = None  # an httpx2 exception class to raise instead of answering
+
+    def transport(self) -> httpx2.MockTransport:
+        return httpx2.MockTransport(self.handle)
+
+    def logins(self) -> list[Sent]:
+        return [s for s in self.sent if s.method == "POST"]
+
+    def reads(self) -> list[Sent]:
+        return [s for s in self.sent if s.method == "GET"]
+
+    def handle(self, request: httpx2.Request) -> httpx2.Response:
+        if self.fail is not None:
+            raise self.fail("canned failure", request=request)
+        method, path = request.method, request.url.path
+        body = json.loads(request.content) if request.content else None
+        query = dict(request.url.params)
+        self.sent.append(Sent(method, path, query, dict(request.headers), body))
+        if not any(m == method and re.fullmatch(p, path) for m, p in ALLOWED):
+            raise AssertionError(f"request outside the confirmed list: {method} {path}")
+        if request.url.host != "my.leviton.com" or request.url.scheme != "https":
+            raise AssertionError(f"request to an unexpected host: {request.url.host}")
+        if (method, path) in self.overrides:
+            status, payload = self.overrides[(method, path)]
+            return httpx2.Response(status, json=payload)
+        if method == "POST":
+            if not self.login_replies:
+                raise AssertionError("unexpected login")
+            status, payload = self.login_replies.pop(0)
+            if status == 200 and self.accept_new_tokens:
+                self.valid_tokens.add(payload["id"])
+            return httpx2.Response(status, json=payload)
+
+        token = query.get("access_token") if "EnergyConsumption" in path else None
+        token = token or request.headers.get("authorization")
+        if token not in self.valid_tokens:
+            rejected = {"error": {"statusCode": 401, "code": "AUTHORIZATION_REQUIRED"}}
+            return httpx2.Response(401, json=rejected)
+        return self.answer(path, query)
+
+    def answer(self, path: str, query: dict[str, str]) -> httpx2.Response:
+        parts = path.removeprefix("/api/").split("/")
+        if parts[0] == "Person":
+            return ok(self.permissions)
+        if parts[0] == "ResidentialAccounts":
+            return ok([r for r in self.residences if str(r["residentialAccountId"]) == parts[1]])
+        if parts[0] == "Residences" and parts[1].startswith("getAllEnergyConsumptionFor"):
+            view = parts[1].removeprefix("getAllEnergyConsumptionFor")
+            if view not in self.energy:
+                raise AssertionError(f"no canned energy answer for {view}")
+            status, payload = self.energy[view]
+            return httpx2.Response(status, json=payload)
+        if parts[0] == "Residences":
+            listing = {
+                "iotSwitches": self.switches,
+                "residentialRooms": self.rooms,
+                "iotWhems": self.hubs,
+            }
+            return ok(listing[parts[2]])
+        if parts[0] == "IotWhems":
+            source = self.breakers if parts[2] == "residentialBreakers" else self.cts
+            return ok(source.get(parts[1], []))
+        raise AssertionError(f"no canned reply for {path}")
+
+
+def ok(payload: Any) -> httpx2.Response:
+    return httpx2.Response(200, json=copy.deepcopy(payload))

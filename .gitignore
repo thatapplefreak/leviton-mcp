@@ -1,3 +1,31 @@
+# Research downloads and raw responses hold real home data
 research/site/
 research/samples/
+
+# Python-generated files
 __pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Secrets and runtime state never belong in the repo
+.env
+*.env
+secrets*
+!*.env.example
+token.json
+kind-overrides.json
+oauth_signing_key
+
+# Local, per-machine assistant settings
+.claude/settings.local.json
+CLAUDE.local.md
+
+# Tooling
+.pytest_cache/
+.ruff_cache/

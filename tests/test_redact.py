@@ -1,0 +1,111 @@
+import json
+import logging
+
+from leviton_mcp import redact as redact_module
+from leviton_mcp.redact import install_log_scrubbing, redact, register_secret, scrub
+
+from .cloud import EMAIL, PASSWORD, TOKEN
+
+
+def test_redacts_the_token_in_an_energy_url():
+    text = f"GET https://my.leviton.com/api/Residences/x?id=1&access_token={TOKEN}&timezone=UTC"
+    out = redact(text)
+    assert TOKEN not in out
+    assert "timezone=UTC" in out
+
+
+def test_redacts_the_login_body():
+    out = redact(json.dumps({"email": EMAIL, "password": PASSWORD}))
+    assert EMAIL not in out
+    assert PASSWORD not in out
+
+
+def test_redacts_the_authorization_header_and_cookies():
+    out = redact(f"Authorization: {TOKEN} Cookie: JSESSIONID=DEADBEEF1234")
+    assert TOKEN not in out
+    assert "DEADBEEF1234" not in out
+    assert "abc.def-123" not in redact("Authorization: Bearer abc.def-123")
+
+
+def test_registered_secret_is_removed_without_a_key(monkeypatch):
+    monkeypatch.setattr(redact_module, "_known_secrets", set())
+    register_secret(PASSWORD)
+    assert PASSWORD not in redact(f"upstream said: {PASSWORD} is wrong")
+
+
+def test_short_values_are_not_registered(monkeypatch):
+    monkeypatch.setattr(redact_module, "_known_secrets", set())
+    register_secret("4821")
+    assert redact("Draw: 14821 W") == "Draw: 14821 W"
+
+
+def test_ordinary_text_is_untouched():
+    text = "Heat Pump draws 3000 W; 12.5 kWh today at 0.16 per kWh"
+    assert redact(text) == text
+
+
+def test_log_records_are_scrubbed_including_tracebacks(caplog):
+    install_log_scrubbing()
+    logger = logging.getLogger("leviton_mcp.test")
+    with caplog.at_level(logging.DEBUG, logger="leviton_mcp.test"):
+        logger.debug("json_data=%s", {"password": PASSWORD, "email": EMAIL})
+        try:
+            raise RuntimeError(f"failed: https://host/x?access_token={TOKEN}")
+        except RuntimeError:
+            logger.exception("call failed")
+    rendered = "\n".join(
+        f"{record.getMessage()}\n{record.exc_text or ''}" for record in caplog.records
+    )
+    assert "RuntimeError" in rendered
+    for secret in (PASSWORD, EMAIL, TOKEN):
+        assert secret not in rendered
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+def test_clean_records_keep_their_arguments_for_formatters_that_read_them(caplog):
+    # uvicorn's access formatter unpacks record.args; wiping it breaks every request log.
+    install_log_scrubbing()
+    logger = logging.getLogger("uvicorn.access.test")
+    args = ("127.0.0.1:5555", "POST", "/mcp", "1.1", 401)
+    with caplog.at_level(logging.INFO, logger="uvicorn.access.test"):
+        logger.info('%s - "%s %s HTTP/%s" %d', *args)
+    assert caplog.records[-1].args == args
+
+
+def test_secrets_in_a_logged_url_are_scrubbed_without_losing_the_arguments(caplog):
+    install_log_scrubbing()
+    logger = logging.getLogger("uvicorn.access.test")
+    path = "/auth/callback?code=gho_abc123&state=xyz789"
+    with caplog.at_level(logging.INFO, logger="uvicorn.access.test"):
+        logger.info('%s - "%s %s HTTP/%s" %d', "127.0.0.1:5555", "GET", path, "1.1", 302)
+    record = caplog.records[-1]
+    assert isinstance(record.args, tuple) and len(record.args) == 5 and record.args[4] == 302
+    rendered = record.getMessage()
+    for secret in ("gho_abc123", "xyz789"):
+        assert secret not in rendered
+    assert "/auth/callback?code=***" in rendered
+
+
+def test_a_secret_split_between_template_and_argument_is_still_scrubbed(caplog):
+    install_log_scrubbing()
+    logger = logging.getLogger("leviton_mcp.test")
+    with caplog.at_level(logging.INFO, logger="leviton_mcp.test"):
+        logger.info("password=%s attempt=%d", "hunter2", 1)
+    assert "hunter2" not in caplog.records[-1].getMessage()
+
+
+def test_oauth_values_in_urls_are_scrubbed():
+    out = redact("GET /token?client_secret=abcdef123456&code_verifier=zzz999&keep=1")
+    assert "abcdef123456" not in out and "zzz999" not in out and "keep=1" in out
+
+
+def test_scrub_masks_registered_secrets_and_drops_identifier_keys_at_any_depth():
+    register_secret("a-long-registered-secret")
+    value = {
+        "note": ["x a-long-registered-secret y"],
+        "nested": [{"id": 5, "serial": "S1", "mac": "m", "localIP": "i", "name": "Den Fan"}],
+        "geopoint": {"lat": 1, "lng": 2},
+        "residenceId": 1,
+        "token": "t",
+    }
+    assert scrub(value) == {"note": ["x *** y"], "nested": [{"name": "Den Fan"}]}
