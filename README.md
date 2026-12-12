@@ -330,8 +330,12 @@ A history, status or lock file others can read is refused (`CONFIG_INVALID`, and
 nothing is recorded) until it is made private. If the history cannot be written (a
 full disk, an exceeded quota), the window ends at the last moment the history took a
 write and no connection is attempted until a real write proves it writable again,
-retried with the same backoff as reconnects; recording then resumes by itself. An open
-window counts as monitored only up to its last message. When recording has stopped,
+retried with the same backoff as reconnects; recording then resumes by itself. While
+the recorder is connected and its status is fresh, the time since the last message is
+monitored (a change then would arrive as a newer message): `history` gives it as
+`confirmed_until` with a `confirmed_note`, not as a gap. A window that is not confirmed
+(a stale status, a recorder that stopped) ends at its last proven moment, and the rest
+is a gap. When recording has stopped,
 `history` says why (`problem`), in general terms; details are in the server log, and the
 record mode exits with status 1 so that its service restarts it.
 

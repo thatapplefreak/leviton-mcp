@@ -27,12 +27,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
 from leviton_mcp import errors
+from leviton_mcp.brand import FOR_RECORDER
 from leviton_mcp.config import Settings
 from leviton_mcp.errors import HomeError
 from leviton_mcp.leviton.client import LevitonHttp, Reply, check_allowed
@@ -51,7 +53,7 @@ EXPIRY_MARGIN = timedelta(hours=1)
 RATE_LIMIT_PAUSE = timedelta(minutes=15)
 RETRY_PAUSE = 1.0  # seconds before a read answered with a passing server error is sent again
 # After any failed sign-in, the recorder causes no other for this long (tool calls may).
-SIGN_IN_RETRY = timedelta(minutes=15)
+SIGN_IN_RETRY = 15 * 60.0  # seconds, on a monotonic clock
 PASSING_FAILURES = frozenset({502, 503, 504})
 
 _NOT_RETRIED = "Sign-in is not retried until the server restarts."
@@ -145,8 +147,10 @@ class MyLevitonSession:
         credentials: Callable[[], Credentials],
         *,
         retry_pause: float = RETRY_PAUSE,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._settings = settings
+        self._monotonic = monotonic
         self._retry_pause = retry_pause
         self._http = http
         self._clock = clock
@@ -157,7 +161,7 @@ class MyLevitonSession:
         self._blocked: HomeError | None = None
         self._blocked_until: datetime | None = None  # None with _blocked: until restart
         self._token_rejected = False  # the pause is for a fresh token that was rejected
-        self._sign_in_failed_at: datetime | None = None
+        self._sign_in_failed_at: float | None = None  # monotonic
 
     async def user_id(self) -> str:
         return (await self._current()).user_id
@@ -211,12 +215,13 @@ class MyLevitonSession:
             and self._clock() < self._blocked_until
         )
 
-    def sign_in_retry_at(self) -> datetime | None:
-        """Fifteen minutes after the last sign-in attempt, when it failed (whatever the
-        reason); None after a success or before any attempt. The recorder waits for it."""
+    def sign_in_wait(self) -> float:
+        """Seconds left of the 15 minutes after the last sign-in attempt, when it failed
+        (whatever the reason); 0 after a success or before any attempt. The recorder waits
+        for it, and a call made for the recorder never signs in before it is over."""
         if self._sign_in_failed_at is None:
-            return None
-        return self._sign_in_failed_at + SIGN_IN_RETRY
+            return 0.0
+        return max(0.0, self._sign_in_failed_at + SIGN_IN_RETRY - self._monotonic())
 
     async def live_sign_in(self) -> tuple[str, Mapping[str, Any]]:
         """The current token and the whole login response it came with: the live
@@ -288,6 +293,13 @@ class MyLevitonSession:
                 token.usable_until is None or self._clock() < token.usable_until
             ):
                 return token
+            # Checked under the lock: two recorder calls that both found no recent failure
+            # must not sign in one after the other.
+            if FOR_RECORDER.get() and self.sign_in_wait() > 0:
+                raise HomeError(
+                    errors.SERVICE_UNAVAILABLE,
+                    "A sign-in failed lately; the recorder does not sign in again yet.",
+                )
             self._token = await self._sign_in()
             return self._token
 
@@ -315,7 +327,7 @@ class MyLevitonSession:
         try:
             token = await self._sign_in_once()
         except BaseException:
-            self._sign_in_failed_at = self._clock()
+            self._sign_in_failed_at = self._monotonic()
             raise
         self._sign_in_failed_at = None
         return token

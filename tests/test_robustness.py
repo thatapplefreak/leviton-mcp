@@ -290,7 +290,16 @@ async def test_a_failing_login_is_tried_at_most_four_times_an_hour_while_connect
 # --- 5. coverage only as far as proven --------------------------------------------------
 
 
-async def test_an_open_window_covers_only_up_to_its_last_message(
+CONFIRMED_NOTE = (
+    "The connection is open and the server is monitoring now. The last message from the "
+    "cloud arrived at 2026-03-10T15:21:00-06:00. A change after that would have arrived as "
+    "a newer message, so the time since then is counted as monitored, not as a gap. If "
+    "nothing arrives for 90 seconds, the connection is treated as lost and the window ends "
+    "at its last message."
+)
+
+
+async def test_while_monitoring_the_time_since_the_last_message_is_confirmed_not_a_gap(
     live, settings, clock, make_recording_server
 ):
     async with Client(make_recording_server()) as client:
@@ -299,13 +308,36 @@ async def test_an_open_window_covers_only_up_to_its_last_message(
         live.current.push(KEEPALIVE)
         await eventually(lambda: json.loads(settings.monitoring_status_path.read_text())
                          ["confirmed_until"] == "2026-03-10T21:21:00.000Z")  # fmt: skip
-        clock.advance(minutes=4)
+        clock.advance(seconds=20)
         result = await data(client, "history", since="2026-03-10T15:20")
     monitoring = result["monitoring"]
     assert monitoring["monitoring_now"] is True
-    assert monitoring["gaps"] == [
-        {"from": "2026-03-10T15:21:00-06:00", "to": "2026-03-10T15:25:00-06:00"}
-    ]
+    assert monitoring["monitored"] == "all"
+    assert monitoring["gaps"] == []
+    assert monitoring["confirmed_until"] == "2026-03-10T15:21:00-06:00"
+    assert monitoring["confirmed_note"] == CONFIRMED_NOTE
+    assert "gaps_note" not in result
+
+
+async def test_another_process_monitoring_now_is_confirmed_the_same_way(
+    live, settings, clock, make_recording_server, stdio_server
+):
+    async with Client(make_recording_server()):
+        await eventually(lambda: lines_of(settings, "window_started"))
+        clock.advance(minutes=1)
+        live.current.push(KEEPALIVE)
+        await eventually(lambda: json.loads(settings.monitoring_status_path.read_text())
+                         ["confirmed_until"] == "2026-03-10T21:21:00.000Z")  # fmt: skip
+        clock.advance(seconds=20)
+        await eventually(lambda: json.loads(settings.monitoring_status_path.read_text())
+                         ["updated"] == "2026-03-10T21:21:20.000Z")  # fmt: skip
+        async with Client(stdio_server) as client:
+            result = await data(client, "history", since="2026-03-10T15:20")
+    monitoring = result["monitoring"]
+    assert monitoring["recorder"] == "another_process"
+    assert (monitoring["monitoring_now"], monitoring["monitored"]) == (True, "all")
+    assert monitoring["confirmed_until"] == "2026-03-10T15:21:00-06:00"
+    assert monitoring["gaps"] == [] and "gaps_note" not in result
 
 
 async def test_a_recorder_whose_status_goes_stale_is_not_taken_to_be_monitoring(
@@ -336,9 +368,12 @@ async def test_a_recorder_whose_status_goes_stale_is_not_taken_to_be_monitoring(
     monitoring = result["monitoring"]
     assert monitoring["recorder"] == "another_process"
     assert monitoring["monitoring_now"] is False
+    assert monitoring["monitored"] == "part"
     assert monitoring["gaps"] == [
         {"from": "2026-03-10T15:10:00-06:00", "to": "2026-03-10T15:20:00-06:00"}
     ]
+    assert "confirmed_until" not in monitoring and "confirmed_note" not in monitoring
+    assert "gaps_note" in result
     assert monitoring["status_note"] == (
         "The recording process has not updated its status since 2026-03-10T15:10:00-06:00; "
         "it may have stopped or hung. Monitoring is not assumed after the last time it "
@@ -372,7 +407,7 @@ async def test_a_recorder_that_dies_is_reported_by_history(
     def broken():
         raise RuntimeError("injected")
 
-    brand.sign_in_retry_at = broken  # a fault in the brand: the recorder cannot go on
+    brand.sign_in_wait = broken  # a fault in the brand: the recorder cannot go on
     server = build_server(brand, settings, clock=clock, recording=True, sleep=sleep,
                           recorder_timings=RECORD_FAST, monotonic=clock.monotonic)  # fmt: skip
     async with Client(server) as client:
@@ -396,7 +431,7 @@ async def test_the_record_mode_reports_a_recorder_that_dies(
     def broken():
         raise RuntimeError("injected")
 
-    brand.sign_in_retry_at = broken
+    brand.sign_in_wait = broken
     healthy = await asyncio.wait_for(
         run_recorder(
             brand,
@@ -465,3 +500,89 @@ async def test_a_journal_held_by_another_process_does_not_block_the_event_loop(
         os.close(descriptor)
     assert result["devices"][0]["outcome"] == "accepted"
     assert ticks >= 10  # the loop kept running while the journal waited for its lock
+
+
+# --- the re-review's findings -----------------------------------------------------------
+
+
+@pytest.fixture
+def stdio_server(settings, cloud, clock, env):
+    from leviton_mcp.leviton import connect
+
+    brand = connect(settings, transport=cloud.transport(), clock=clock, env=env,
+                    op_reader=no_op, timings=FAST)  # fmt: skip
+    return build_server(brand, settings, clock=clock)
+
+
+async def test_two_recorder_calls_at_once_sign_in_only_once(
+    cloud, settings, clock, make_recorder_brand
+):
+    """The hourly read and the token check at the same moment, the token due and the
+    login failing: the second must not sign in straight after the first failed."""
+    from leviton_mcp.brand import FOR_RECORDER
+
+    settings.token_path.unlink()
+    cloud.login_replies = [(503, {"error": {"statusCode": 503}})] * 5
+    brand = make_recorder_brand()
+
+    async def as_recorder():
+        FOR_RECORDER.set(True)
+        return await asyncio.gather(brand.read_home(), brand.read_home(),
+                                    return_exceptions=True)  # fmt: skip
+
+    results = await asyncio.create_task(as_recorder())
+    assert all(isinstance(r, Exception) for r in results)
+    assert len(cloud.logins()) == 1
+    # A tool call is not held back: it may sign in again.
+    with pytest.raises(Exception):  # noqa: B017 (the 503 is the point, not its type)
+        await brand.read_home()
+    assert len(cloud.logins()) == 2
+    await brand.close()
+
+
+async def test_the_wait_after_a_failed_sign_in_ignores_wall_clock_steps(
+    cloud, settings, clock, make_recorder_brand
+):
+    settings.token_path.unlink()
+    cloud.login_replies = [(503, {"error": {"statusCode": 503}})]
+    brand = make_recorder_brand()
+    with pytest.raises(Exception):  # noqa: B017
+        await brand.read_home()
+    clock.now = clock.now.replace(hour=20)  # an hour back
+    assert brand.sign_in_wait() == 900.0
+    clock.advance(minutes=15)
+    assert brand.sign_in_wait() == 0.0
+    await brand.close()
+
+
+async def test_a_change_cancelled_at_shutdown_is_not_claimed_by_the_window(
+    live, settings, clock, make_recording_server, monkeypatch
+):
+    """The writer thread is busy with a status write when a change arrives, and the
+    server stops before the change is written: the window must end before that change."""
+    import threading
+
+    from leviton_mcp import recorder as recorder_module
+
+    entered, release = threading.Event(), threading.Event()
+    original = recorder_module.write_status
+    blocking = False
+
+    def slow_status(path, status):
+        if blocking:
+            entered.set()
+            release.wait(5)
+        original(path, status)
+
+    monkeypatch.setattr(recorder_module, "write_status", slow_status)
+    async with Client(make_recording_server()):
+        await eventually(lambda: lines_of(settings, "window_started"))
+        clock.advance(minutes=1)
+        blocking = True
+        await eventually(entered.is_set)  # the writer thread is held
+        live.current.push(at_device(201, power="OFF"))
+        await asyncio.sleep(0.05)  # the change's write is queued behind it
+        threading.Timer(0.3, release.set).start()
+    assert lines_of(settings, "change") == []
+    ended = lines_of(settings, "window_ended")[0]
+    assert (ended["reason"], ended["t"]) == ("server_stopped", "2026-03-10T21:20:00.000Z")

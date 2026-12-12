@@ -41,6 +41,7 @@ from typing import Any
 
 from leviton_mcp import errors
 from leviton_mcp.brand import (
+    FOR_RECORDER,
     Alive,
     Brand,
     Device,
@@ -273,6 +274,9 @@ class Recorder:
     # --- running ---------------------------------------------------------------------
 
     async def run(self) -> None:
+        # Every call made from here on (and in the tasks started here) is the recorder's:
+        # the session will not sign in again soon after a failed sign-in for it.
+        FOR_RECORDER.set(True)
         self._files = ThreadPoolExecutor(max_workers=1, thread_name_prefix="history-writer")
         tasks: list[asyncio.Task[None]] = []
         try:
@@ -385,11 +389,7 @@ class Recorder:
     def _delay(self, step: int) -> float:
         """The backoff for this step, and never before the brand allows another sign-in
         after a failed one."""
-        delay = BACKOFF[min(step, len(BACKOFF) - 1)]
-        retry_at = self._brand.sign_in_retry_at()
-        if retry_at is not None:
-            delay = max(delay, (retry_at - self._clock()).total_seconds())
-        return delay
+        return max(BACKOFF[min(step, len(BACKOFF) - 1)], self._brand.sign_in_wait())
 
     async def _connect_forever(self) -> None:
         step = 0
@@ -593,9 +593,11 @@ class Recorder:
         window = self._window
         if window is None:
             return
-        window.last_alive = max(window.last_alive, item.at)
         if isinstance(item, Observation):
+            # Its changes are written first: if that is cancelled or fails, the window
+            # must not claim the moment of a change the history does not hold.
             await self._observe(window, item)
+        window.last_alive = max(window.last_alive, item.at)
 
     async def _observe(self, window: _Window, seen: Observation) -> None:
         tracked = window.tracked.get(seen.key)
@@ -669,8 +671,7 @@ class Recorder:
         window = self._window
         if window is None:
             return None
-        retry_at = self._brand.sign_in_retry_at()
-        if retry_at is not None and retry_at > self._clock():
+        if self._brand.sign_in_wait() > 0:
             return None  # it could sign in, and a sign-in failed lately: next hour
         for item in feed.pending():
             await self._take(item)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Mapping
 
 import httpx2
@@ -25,6 +26,7 @@ def connect(
     op_reader: Callable[[str, str | None], str] = op_read,
     timings: Timings | None = None,
     opener: SocketOpener = open_websocket,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> MyLeviton:
     """The brand for this home. Nothing is sent until the first read.
 
@@ -32,7 +34,7 @@ def connect(
     means the secrets are never touched. *transport* replaces the network in tests, and
     *timings* shortens the command request limit, the pause before a read is retried and
     the live connection's limits. *opener* replaces the websocket in tests; only the
-    recorder ever opens one.
+    recorder ever opens one. *monotonic* times the pause after a failed sign-in.
     """
     timings = timings or Timings()
     http = LevitonHttp(transport)
@@ -42,6 +44,7 @@ def connect(
         clock,
         lambda: load_credentials(settings, env, op_reader),
         retry_pause=timings.retry_pause,
+        monotonic=monotonic,
     )
     journal = CommandJournal(settings.command_journal_path, clock)
     return MyLeviton(session, http, clock, timings=timings, journal=journal, opener=opener)

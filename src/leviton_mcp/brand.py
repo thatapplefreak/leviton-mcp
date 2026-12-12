@@ -9,9 +9,14 @@ results sit above this interface, in the tool surface.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol
+
+# Set in the recorder's own tasks: a call made for the recorder must not sign in again
+# within 15 minutes of a failed sign-in. Tool calls never set it.
+FOR_RECORDER: ContextVar[bool] = ContextVar("for_recorder", default=False)
 
 Kind = Literal["light", "fan", "appliance", "open_flame_appliance"]
 KINDS: tuple[Kind, ...] = ("light", "fan", "appliance", "open_flame_appliance")
@@ -278,9 +283,9 @@ class Brand(Protocol):
         """
         ...
 
-    def sign_in_retry_at(self) -> datetime | None:
-        """After a failed sign-in, the time before which the recorder must not cause
-        another (it may sign in on any read); None when none failed lately."""
+    def sign_in_wait(self) -> float:
+        """Seconds until the recorder may cause another sign-in after a failed one (any
+        read may sign in), on a monotonic clock; 0 when none failed lately."""
         ...
 
     async def open_live_feed(self, devices: Sequence[Device]) -> LiveFeed:

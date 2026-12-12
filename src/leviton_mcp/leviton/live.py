@@ -390,8 +390,7 @@ class LevitonFeed:
         four times an hour from here."""
         while self._reason is None:
             await asyncio.sleep(self._timings.token_check)
-            retry_at = self._session.sign_in_retry_at()
-            if retry_at is not None and retry_at > self._clock():
+            if self._session.sign_in_wait() > 0:
                 continue
             try:
                 async with asyncio.timeout(self._timings.token_check_limit):

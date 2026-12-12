@@ -245,6 +245,7 @@ def make_recorder_brand(settings, cloud, clock, env, live) -> Callable[..., Any]
             op_reader=no_op,
             timings=overrides.get("timings", LIVE_FAST),
             opener=overrides.get("opener", live.open),
+            monotonic=clock.monotonic,
         )
 
     return make

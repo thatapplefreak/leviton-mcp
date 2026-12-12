@@ -86,6 +86,16 @@ OCCUPANCY_READ_NOTE = (
 )
 NONE_REPORTS_NOTE = "No device in the home reports occupancy."
 NONE_IN_ROOM_NOTE = "No device in this room reports occupancy."
+# The recorder's silence limit (the brand's default): a connection that sends nothing for
+# this long is treated as lost, and its window ends at its last message.
+SILENCE_SECONDS = 90
+CONFIRMED_NOTE = (
+    "The connection is open and the server is monitoring now. The last message from the "
+    "cloud arrived at {until}. A change after that would have arrived as a newer message, "
+    "so the time since then is counted as monitored, not as a gap. If nothing arrives for "
+    "{silence} seconds, the connection is treated as lost and the window ends at its last "
+    "message."
+)
 STALE_NOTE = (
     "The recording process has not updated its status since {since}; it may have stopped "
     "or hung. Monitoring is not assumed after the last time it confirmed."
@@ -112,6 +122,7 @@ class _View:
     zone: ZoneInfo
     problem: str | None = None  # why recording stopped, in general terms
     stale_since: datetime | None = None  # the recording process's last status update
+    confirmed_until: datetime | None = None  # while monitoring now: the last message
 
     @property
     def open_window(self) -> Window | None:
@@ -166,21 +177,26 @@ class HistoryTools:
                 and status_time(status, "window_started") == windows[-1].start
             )
             other = status if who == "another_process" else None
+            confirmed = status_time(status, "confirmed_until") if monitoring_now else None
             state = other.get("state") if other else "stopped"
             raw = other.get("devices_not_monitored") if other else None
             not_monitored = raw if type(raw) is int else 0
             if other and isinstance(other.get("problem"), str):
                 problem = other["problem"]
-            confirmed = None
         covered = []
+        confirmed_now = None
         for index, window in enumerate(windows):
             if window.end is not None:
                 covered.append(window.end)
                 continue
             # Open in the file: covered only as far as proven.
             last = index == len(windows) - 1
-            if last and monitoring_now and confirmed is not None:
-                end = max(confirmed, window.start)
+            if last and monitoring_now:
+                # Connected and confirmed now: a change after the last message would have
+                # arrived as a newer one, so the time since is not a gap. It is reported
+                # apart, as confirmed_until.
+                end = now
+                confirmed_now = max(confirmed or window.start, window.start)
             else:
                 end = open_window_end(window, history.lines, status)
             covered.append(end)
@@ -201,6 +217,7 @@ class HistoryTools:
             zone(time_zone),
             problem,
             stale_since,
+            confirmed_now,
         )
 
     # --- history ---------------------------------------------------------------------
@@ -483,6 +500,11 @@ def _monitoring(view: _View, start: datetime, end: datetime) -> dict[str, Any]:
         result["windows_truncated"] = True
     result["gaps"] = [{"from": local_text(a, local), "to": local_text(b, local)} for a, b in gaps]
     result["monitoring_now"] = view.monitoring_now
+    if view.confirmed_until is not None:
+        result["confirmed_until"] = local_text(view.confirmed_until, local)
+        result["confirmed_note"] = CONFIRMED_NOTE.format(
+            until=result["confirmed_until"], silence=SILENCE_SECONDS
+        )
     result["recorder"] = view.recorder
     if not view.monitoring_now and view.state is not None:
         result["state"] = view.state

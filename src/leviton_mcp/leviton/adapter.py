@@ -377,8 +377,8 @@ class MyLeviton:
             names.append(NO_ROOM)
         return Home(rooms=tuple(names), devices=devices, time_zone=home.time_zone)
 
-    def sign_in_retry_at(self) -> datetime | None:
-        return self._session.sign_in_retry_at()
+    def sign_in_wait(self) -> float:
+        return self._session.sign_in_wait()
 
     async def open_live_feed(self, devices: Sequence[Device]) -> LiveFeed:
         return await open_feed(
