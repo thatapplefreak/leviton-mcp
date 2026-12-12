@@ -75,6 +75,7 @@ def switch(
     max_level: int = 100,
     connected: bool = True,
     deleted: bool = False,
+    occupied: bool | None = None,
 ) -> dict:
     return {
         "id": switch_id,
@@ -94,8 +95,22 @@ def switch(
         "residenceId": RESIDENCE_ID,
         "rssi": -50,
         "deleted": deleted,
+        "motionOccupied": occupied,  # null on every model without a motion sensor
         "lastUpdated": "2026-03-10T15:00:00.000Z",
     }
+
+
+LANDING_ROOM_ID = 14
+LANDING_LIGHT_ID = 205
+
+
+def add_landing_light(cloud: FakeCloud, *, occupied: bool = False, power: str = "OFF") -> None:
+    """An invented motion-sensing dimmer that reports occupancy, in its own room."""
+    cloud.rooms.append({"id": LANDING_ROOM_ID, "name": "Landing", "residenceId": RESIDENCE_ID})
+    cloud.switches.append(
+        switch(LANDING_LIGHT_ID, "Landing Light", "D2MSD", "flush-mount", LANDING_ROOM_ID,
+               power=power, brightness=60, occupied=occupied)
+    )  # fmt: skip
 
 
 def rooms() -> list[dict]:
@@ -307,6 +322,9 @@ class FakeCloud:
     timeline: Timeline = field(default_factory=lambda: Timeline())
     # The PATCHes since the last read of the switches: a command reads them fresh first.
     _patched: set[str] = field(default_factory=set)
+    # Called with (switch ID, the fields the cloud changed) when a PATCH is applied: the
+    # fake live connection sends the cloud's echo from here.
+    on_accepted: list[Callable[[int, dict], None]] = field(default_factory=list)
 
     def transport(self) -> httpx2.MockTransport:
         return httpx2.MockTransport(self.handle_async)
@@ -419,9 +437,14 @@ class FakeCloud:
         if isinstance(reply, int) and reply != 200:
             return httpx2.Response(reply, json={"error": {"statusCode": reply}})
         record = self.switch(switch_id)
+        changed = dict(body)
         if "brightness" in body and switch_id not in self.level_leaves_off:
+            if record["power"] != "ON":
+                changed["power"] = "ON"
             record["power"] = "ON"
         record.update(body)
+        for hook in self.on_accepted:
+            hook(switch_id, changed)
         if reply is LOST:
             raise httpx2.ReadTimeout("canned lost answer", request=request)
         if isinstance(reply, Answered):

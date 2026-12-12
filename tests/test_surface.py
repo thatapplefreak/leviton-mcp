@@ -40,14 +40,17 @@ READ_TOOLS = {
     "list_panels": set(),
     "usage": {"view", "panel", "circuit"},
     "current_draw": {"panel", "circuit"},
+    "occupancy": {"room"},
 }
+# Reads files on the host only: read-only, but not open-world.
+HISTORY_TOOL = {"history": {"device", "room", "kind", "changes", "since", "until", "limit"}}
 COMMAND_TOOLS = {
     "turn_on": {"device", "room", "kind"},
     "turn_off": {"device", "room", "kind"},
     "set_brightness": {"device", "room", "kind", "brightness"},
     "set_speed": {"device", "room", "kind", "speed"},
 }
-TOOLS = READ_TOOLS | COMMAND_TOOLS | {"set_device_kind": {"device", "kind"}}
+TOOLS = READ_TOOLS | HISTORY_TOOL | COMMAND_TOOLS | {"set_device_kind": {"device", "kind"}}
 CHANGE_WORDS = ("set", "turn", "switch", "toggle", "update", "delete", "control", "command",
                 "write", "patch", "bandwidth", "trip", "brighten")  # fmt: skip
 
@@ -81,11 +84,14 @@ async def run_every_tool(client) -> list:
         ("turn_on", {"kind": "open_flame_appliance"}),
         ("set_device_kind", {"device": "Den Hearth", "kind": "no_override"}),
         ("list_devices", {"room": "Nowhere"}),
+        ("occupancy", {}),
+        ("history", {}),
+        ("history", {"room": "Den", "changes": "state", "limit": 5}),
     ]
     return [await call(client, name, **arguments) for name, arguments in calls]
 
 
-async def test_exactly_the_ten_tools_exist(client):
+async def test_exactly_the_twelve_tools_exist(client):
     tools = await client.list_tools()
     assert {t.name for t in tools} == set(TOOLS)
 
@@ -101,9 +107,19 @@ async def test_the_read_tools_are_annotated_as_reads(client):
         assert hints.destructive_hint in (None, False), tool.name
 
 
+async def test_the_history_tool_reads_only_files_on_the_host(client):
+    (tool,) = [t for t in await client.list_tools() if t.name == "history"]
+    hints = tool.annotations
+    assert hints.read_only_hint is True and hints.idempotent_hint is True
+    assert hints.open_world_hint is False
+    assert hints.destructive_hint in (None, False)
+    text = " ".join(tool.description.split())
+    assert "never contacts the cloud" in text and "gap" in text
+
+
 async def test_the_tools_that_change_things_are_annotated_so(client):
     for tool in await client.list_tools():
-        if tool.name in READ_TOOLS:
+        if tool.name in READ_TOOLS or tool.name in HISTORY_TOOL:
             continue
         hints = tool.annotations
         assert hints.read_only_hint is False, tool.name
@@ -115,7 +131,7 @@ async def test_the_tools_that_change_things_are_annotated_so(client):
 
 async def test_no_read_tool_offers_to_change_anything(client):
     for tool in await client.list_tools():
-        if tool.name not in READ_TOOLS:
+        if tool.name not in READ_TOOLS and tool.name not in HISTORY_TOOL:
             continue
         words = tool.name.split("_") + tool.description.lower().replace(",", " ").split()
         words = [w for w in words if w.strip(".:;") not in COMMAND_TOOLS]  # a mention only
@@ -181,7 +197,12 @@ async def test_tool_names_and_descriptions_are_brand_neutral(client):
 async def test_the_server_instructions_say_what_clients_must_know():
     text = " ".join(INSTRUCTIONS.split())
     for phrase in (
-        "Five tools read and five change things",
+        "Seven tools read and five change things",
+        "`history` lists recorded changes and the monitoring windows for the period. Changes "
+        "during a gap are missing: say so, and never say nothing happened when part of the "
+        "period was not monitored. Pass `source`/`via` on as described by the result's notes.",
+        "`occupancy` gives each occupancy-reporting device's room as occupied or empty, as the "
+        "cloud last recorded it.",
         "only send a command the owner asked for in this conversation, once",
         "`appliance` includes open-flame appliances; `light` never includes an appliance",
         "`flame_warning` must always be passed on to the owner",

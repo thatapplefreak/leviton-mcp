@@ -1,15 +1,21 @@
-"""MCP server for the home, over stdio or authenticated HTTP.
+"""MCP server for the home, over stdio or authenticated HTTP, and the recorder.
 
-Five tools read and five change things: commands for lights, fans and appliances, and
+Seven tools read and five change things: commands for lights, fans and appliances, and
 the kind override. No tool can switch a circuit or touch a panel.
+
+The HTTP service records the history (when it holds the recorder lock), and so does the
+``record`` mode, which serves no tools and opens no listener. A stdio process never
+records and never opens a websocket.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import functools
 import logging
 import os
+import signal
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -24,7 +30,9 @@ from leviton_mcp.brand import Brand
 from leviton_mcp.commands import Commands
 from leviton_mcp.config import Settings
 from leviton_mcp.errors import HomeError, translate
+from leviton_mcp.history_tools import DEFAULT_LIMIT, MAX_LIMIT, HistoryTools
 from leviton_mcp.kind_tool import KindTool
+from leviton_mcp.recorder import Recorder, RecorderTimings, Sleep, stop_recorder
 from leviton_mcp.redact import install_log_scrubbing, scrub
 from leviton_mcp.times import Clock, utc_now
 from leviton_mcp.tools import Reads
@@ -32,13 +40,13 @@ from leviton_mcp.tools import Reads
 _LOGGER = logging.getLogger(__name__)
 
 SERVER_NAME = "leviton"
-TRANSPORTS = ("stdio", "http")
+TRANSPORTS = ("stdio", "http", "record")
 
 INSTRUCTIONS = """\
 Access to the lights, fans, appliances and electricity use of the owner's home,
 through the My Leviton cloud.
 
-- Five tools read and five change things. `turn_on`, `turn_off`, `set_brightness`
+- Seven tools read and five change things. `turn_on`, `turn_off`, `set_brightness`
   and `set_speed` act on real devices in the owner's home: only send a command the
   owner asked for in this conversation, once.
 - A target is one device by name (with its room if two share a name), or one kind
@@ -66,6 +74,11 @@ through the My Leviton cloud.
   tell the owner.
 - `set_device_kind` changes which kind a device counts as; use it only when the owner
   asks.
+- `history` lists recorded changes and the monitoring windows for the period. Changes
+  during a gap are missing: say so, and never say nothing happened when part of the
+  period was not monitored. Pass `source`/`via` on as described by the result's notes.
+- `occupancy` gives each occupancy-reporting device's room as occupied or empty, as the
+  cloud last recorded it.
 - Device state is as the cloud last recorded it.
   Offline devices show their last known state.
 - Draw is only as recent as each panel's last reported change.
@@ -88,6 +101,8 @@ _READ = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hi
 _COMMAND = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True
 )
+# The history: reads files on the host only, never the cloud.
+_HISTORY = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
 # The kind override: changes a file on the host, and reads the cloud to check the name.
 _KIND = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True
@@ -144,24 +159,46 @@ def _guarded[**P, R](fn: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]
 
 
 def build_server(
-    brand: Brand, settings: Settings, auth: Any = None, *, clock: Clock = utc_now
+    brand: Brand,
+    settings: Settings,
+    auth: Any = None,
+    *,
+    clock: Clock = utc_now,
+    recording: bool = False,
+    sleep: Sleep = asyncio.sleep,
+    recorder_timings: RecorderTimings | None = None,
 ) -> FastMCP:
     """Build the server over one brand.
 
     *auth* is the OAuth provider for HTTP mode. stdio has no use for one: its
-    security boundary is the process that launched it. *clock* times the command cap.
+    security boundary is the process that launched it. *clock* times the command cap,
+    the history and the command journal.
+
+    With *recording* (the HTTP service), the server records the history while it runs,
+    if no other process holds the recorder lock. Without it (stdio), nothing in the
+    server opens a live connection. *sleep* and *recorder_timings* are for tests.
     """
+    timings = recorder_timings or RecorderTimings()
+    recorder = Recorder(brand, settings, clock, sleep=sleep, timings=timings) if recording else None
 
     @asynccontextmanager
     async def lifespan(_: FastMCP) -> AsyncIterator[dict[str, Any]]:
+        task = None
+        if recorder is not None:
+            task = asyncio.create_task(recorder.run(), name="recorder")
         try:
             yield {}
         finally:
-            await brand.close()
+            try:
+                if task is not None:
+                    await stop_recorder(task, timings.stop)
+            finally:
+                await brand.close()
 
     reads = Reads(brand, settings)
     commands = Commands(brand, settings, clock)
     kinds = KindTool(brand, settings)
+    history_tools = HistoryTools(brand, settings, clock, recorder)
     mcp = FastMCP(
         SERVER_NAME,
         instructions=INSTRUCTIONS,
@@ -232,6 +269,62 @@ def build_server(
         circuits also show each leg. Only as recent as each panel's last reported
         change."""
         return await reads.current_draw(panel, circuit)
+
+    @mcp.tool(annotations=_HISTORY)
+    @_guarded
+    async def history(
+        device: DeviceName = None,
+        room: Annotated[
+            str | None,
+            Field(
+                description="A room name, case ignored. With `device`: the room of that "
+                "device, to tell apart two devices with the same name."
+            ),
+        ] = None,
+        kind: Annotated[
+            Literal["light", "fan", "appliance", "open_flame_appliance"] | None,
+            Field(
+                description="Only devices of this kind, as they count now. `appliance` "
+                "includes open-flame appliances. Not with `device`."
+            ),
+        ] = None,
+        changes: Annotated[
+            Literal["all", "state", "occupancy"],
+            Field(
+                description="state: on, off, brightness and speed. occupancy: a room "
+                "becoming occupied or empty. all: both."
+            ),
+        ] = "all",
+        since: Annotated[
+            str | None,
+            Field(
+                description="ISO 8601 date-time; without an offset, the home's local time. "
+                "Default: 24 hours before `until`. At most 90 days back."
+            ),
+        ] = None,
+        until: Annotated[
+            str | None,
+            Field(description="ISO 8601 date-time, as `since`. Default: now."),
+        ] = None,
+        limit: Annotated[
+            int, Field(ge=1, le=MAX_LIMIT, description="At most this many changes, newest first.")
+        ] = DEFAULT_LIMIT,
+    ) -> dict:
+        """Changes this machine recorded: a device going on or off, a new brightness or
+        speed, a room becoming occupied or empty, newest first, with where each came from
+        as far as is known. It reads what this machine recorded and never contacts the
+        cloud. It also lists the monitoring windows and the gaps between them for the
+        period: changes during a gap are missing, so never say nothing happened when part
+        of the period was not monitored. Times are the home's local time."""
+        return await history_tools.history(device, room, kind, changes, since, until, limit)
+
+    @mcp.tool(annotations=_READ)
+    @_guarded
+    async def occupancy(room: RoomName = None) -> dict:
+        """Whether each device that reports occupancy detects someone in its room:
+        occupied or empty, as the cloud last recorded it, and since when if the history
+        shows it. Says so when no device reports occupancy."""
+        return await history_tools.occupancy(room)
 
     @mcp.tool(annotations=_COMMAND)
     @_guarded
@@ -344,8 +437,9 @@ def main(argv: list[str] | None = None) -> None:
         "--transport",
         choices=TRANSPORTS,
         default=None,
-        help="stdio for a local client (default); http for remote clients through a tunnel. "
-        "Overrides LEVITON_MCP_TRANSPORT.",
+        help="stdio for a local client (default); http for remote clients through a tunnel "
+        "(it also records the history); record to record the history only, serving no "
+        "tools and opening no listener. Overrides LEVITON_MCP_TRANSPORT.",
     )
     args = parser.parse_args(argv)
     # argparse does not check a default against `choices`, so the setting is checked here:
@@ -359,9 +453,9 @@ def main(argv: list[str] | None = None) -> None:
         stream=sys.stderr,
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
-    # The HTTP library logs full request URLs, and the energy URLs carry the token.
-    # This server opens no websocket, but the library is installed with FastMCP and
-    # logs every frame at DEBUG, so it is held too.
+    # The HTTP library logs full request URLs, and the energy URLs carry the token. The
+    # websocket library logs every frame at DEBUG, and the live connection's sign-in
+    # holds the token: it is held too.
     for name in ("httpx2", "httpcore2", "httpx", "httpcore", "websockets"):
         logging.getLogger(name).setLevel(logging.WARNING)
 
@@ -379,6 +473,9 @@ def main(argv: list[str] | None = None) -> None:
     if transport == "stdio":
         build_server(connect(settings), settings).run(transport="stdio", show_banner=False)
         return
+    if transport == "record":
+        asyncio.run(run_recorder(connect(settings), settings))
+        return
 
     from leviton_mcp import http  # imported late: stdio never needs the OAuth stack
 
@@ -387,7 +484,40 @@ def main(argv: list[str] | None = None) -> None:
     except HomeError as exc:
         _LOGGER.error("%s", exc)
         raise SystemExit(2) from None
-    http.run_http(build_server(connect(settings), settings, auth), settings)
+    http.run_http(build_server(connect(settings), settings, auth, recording=True), settings)
+
+
+async def run_recorder(
+    brand: Brand,
+    settings: Settings,
+    *,
+    clock: Clock = utc_now,
+    sleep: Sleep = asyncio.sleep,
+    timings: RecorderTimings | None = None,
+) -> None:
+    """Record the history until SIGINT or SIGTERM, serving no tools and opening no
+    listener. Then close the live connection, end the window and release the lock."""
+    timings = timings or RecorderTimings()
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    signals = (signal.SIGINT, signal.SIGTERM)
+    for number in signals:
+        loop.add_signal_handler(number, stop.set)
+    recorder = Recorder(brand, settings, clock, sleep=sleep, timings=timings)
+    task = asyncio.create_task(recorder.run(), name="recorder")
+    stopping = asyncio.create_task(stop.wait())
+    _LOGGER.info("Recording the history; no tools are served")
+    try:
+        await asyncio.wait({task, stopping}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        stopping.cancel()
+        for number in signals:
+            loop.remove_signal_handler(number)
+        try:
+            await stop_recorder(task, timings.stop)
+        finally:
+            await brand.close()
+    _LOGGER.info("Recorder stopped")
 
 
 if __name__ == "__main__":

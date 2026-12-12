@@ -145,8 +145,8 @@ def test_main_exits_instead_of_serving_http_unprotected(monkeypatch, tmp_path):
 
 
 def test_main_holds_the_network_libraries_loggers_at_warning(monkeypatch, tmp_path):
-    """At DEBUG the HTTP libraries log URLs with the token. The websocket library is
-    unused here, but installed with FastMCP, and logs every frame at DEBUG."""
+    """At DEBUG the HTTP libraries log URLs with the token, and the websocket library logs
+    every frame, the live connection's sign-in (which holds the token) included."""
     test_main_exits_instead_of_serving_http_unprotected(monkeypatch, tmp_path)
     for name in ("httpx2", "httpcore2", "websockets"):
         assert logging.getLogger(name).level == logging.WARNING, name
