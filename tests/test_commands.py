@@ -381,8 +381,9 @@ async def test_a_silent_device_is_unconfirmed_with_the_note(live, client):
     result = await data(client, "turn_off", device="Study Lamp")
     assert result["devices"][0]["outcome"] == "unconfirmed"
     assert result["devices"][0]["reason"] == "no_device_message"
-    assert result["confirmation_note"].startswith("Unconfirmed means the cloud accepted")
+    assert "the cloud accepted the command" in result["confirmation_note"]
     assert "Do not resend on your own" in result["confirmation_note"]
+    assert "no_answer_note" not in result and "could_not_connect_note" not in result
 
 
 async def test_a_message_after_the_command_does_not_confirm(live, client):
@@ -456,7 +457,8 @@ async def test_a_refusal_for_one_device_does_not_stop_the_next(cloud, client):
         (429, "failed", "rate_limited", "The cloud started limiting requests"),
         (401, "failed", "sign_in_rejected", "The cloud rejected the sign-in"),
         (httpx2.ReadTimeout, "unconfirmed", "no_answer_from_cloud", "did not answer"),
-        (httpx2.ConnectError, "unconfirmed", "no_answer_from_cloud", "did not answer"),
+        (httpx2.ConnectError, "not_sent", "could_not_connect", "could not connect"),
+        (httpx2.ConnectTimeout, "not_sent", "could_not_connect", "could not connect"),
     ],
 )
 async def test_a_stop_condition_leaves_the_rest_alone(cloud, client, reply, outcome, reason, why):
@@ -468,8 +470,70 @@ async def test_a_stop_condition_leaves_the_rest_alone(cloud, client, reply, outc
     assert [d["outcome"] for d in rest] == ["not_sent", "not_sent"]
     assert all("reason" not in d for d in rest)
     assert why in result["not_sent_note"]
-    assert result["counts"] == {outcome: 1, "not_sent": 2}
+    expected = {"not_sent": 3} if outcome == "not_sent" else {outcome: 1, "not_sent": 2}
+    assert result["counts"] == expected
     assert "http_status" not in first  # only a plain refusal carries the status
+
+
+@pytest.mark.parametrize("failure", [httpx2.ConnectError, httpx2.ConnectTimeout,
+                                     httpx2.PoolTimeout])  # fmt: skip
+async def test_a_request_that_could_not_connect_was_not_sent(cloud, client, failure):
+    cloud.patch_replies[STUDY_LAMP] = [failure]
+    result = await data(client, "turn_off", device="Study Lamp")
+    (device,) = result["devices"]
+    assert (device["outcome"], device["reason"]) == ("not_sent", "could_not_connect")
+    assert "changed nothing" in result["could_not_connect_note"]
+    for claim in ("confirmation_note", "no_answer_note", "flame_warning"):
+        assert claim not in result, claim
+    assert "accepted" not in str(result)
+    assert cloud.switch(STUDY_LAMP)["power"] == "ON"  # the cloud's record never changed
+
+
+async def test_a_turn_on_that_could_not_connect_after_a_brightness(cloud, client):
+    cloud.patch_replies[DESK] = [200, httpx2.ConnectError]
+    result = await data(client, "set_brightness", kind="light", room="Study", brightness=40)
+    desk, lamp, shelf = result["devices"]
+    assert (desk["outcome"], desk["reason"]) == ("failed", "turn_on_not_sent")
+    assert desk["note"] == (
+        "The brightness was stored, but the request to turn the device on could not be sent."
+    )
+    assert "turned_on" not in desk
+    assert lamp["outcome"] == "not_sent"  # the cloud is unreachable: the rest are left alone
+    assert (shelf["outcome"], shelf["reason"]) == ("skipped", "cannot_dim")
+    assert "could_not_connect_note" in result
+    assert cloud.switch(DESK)["power"] == "OFF"
+
+
+async def test_a_turn_on_that_could_not_connect_gives_no_flame_warning(cloud, client):
+    cloud.patch_replies[DEN_HEARTH] = [httpx2.ConnectError]
+    result = await data(client, "turn_on", device="Den Hearth")
+    assert result["devices"][0]["reason"] == "could_not_connect"
+    assert "flame_warning" not in result and "flame_warning" not in result["devices"][0]
+
+
+async def test_a_request_without_an_answer_claims_nothing_was_accepted(cloud, live, client):
+    live.scripts[DESK] = "silent"
+    cloud.patch_replies[DESK] = [httpx2.ReadTimeout]
+    result = await data(client, "turn_off", kind="light", room="Study")
+    desk, *rest = result["devices"]
+    assert (desk["outcome"], desk["reason"]) == ("unconfirmed", "no_answer_from_cloud")
+    assert [d["outcome"] for d in rest] == ["not_sent", "not_sent"]
+    assert result["no_answer_note"] == (
+        "For the devices unconfirmed with no_answer_from_cloud, the request reached the "
+        "network but the cloud did not answer, so whether the command was applied is not "
+        "known. Read the device's state with list_devices before sending another command, "
+        "and tell the owner. Do not resend on your own."
+    )
+    assert "confirmation_note" not in result
+    assert "accepted" not in str(result)
+
+
+async def test_a_turn_on_without_an_answer_is_not_reported_as_turned_on(cloud, live, client):
+    live.scripts[DESK] = "silent"
+    cloud.patch_replies[DESK] = [200, httpx2.ReadTimeout]
+    result = await data(client, "set_brightness", device="Study Desk Light", brightness=40)
+    (desk,) = result["devices"]
+    assert desk["reason"] == "no_answer_from_cloud" and "turned_on" not in desk
 
 
 async def test_a_device_with_no_answer_can_still_confirm(cloud, client):

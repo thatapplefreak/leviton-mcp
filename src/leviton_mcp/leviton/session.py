@@ -32,7 +32,7 @@ from typing import Any
 from leviton_mcp import errors
 from leviton_mcp.config import Settings
 from leviton_mcp.errors import HomeError
-from leviton_mcp.leviton.client import LevitonHttp, Reply
+from leviton_mcp.leviton.client import LevitonHttp, Reply, check_allowed
 from leviton_mcp.private_files import read_private_file, write_private_file
 from leviton_mcp.redact import register_secret
 from leviton_mcp.secret_sources import resolve_secrets
@@ -125,6 +125,10 @@ def _login_error(status: int) -> tuple[HomeError, timedelta | None]:
     raise HomeError(errors.SERVICE_UNAVAILABLE, "My Leviton could not sign in right now.")
 
 
+def _switch_path(switch_id: str) -> str:
+    return f"/IotSwitches/{switch_id}"
+
+
 class MyLevitonSession:
     def __init__(
         self,
@@ -205,6 +209,11 @@ class MyLevitonSession:
         as any call may, so a failure here means the request was never sent."""
         return (await self._current()).value
 
+    def check_command(self, switch_id: str, body: Mapping[str, Any]) -> None:
+        """Raise ``INTERNAL`` unless the client would send this command request: the
+        same check ``send_command`` makes, run on its own before anything counts."""
+        check_allowed("PATCH", _switch_path(switch_id), {}, body)
+
     async def send_command(
         self, switch_id: str, body: Mapping[str, Any], token: str, time_limit: float
     ) -> Reply:
@@ -213,7 +222,7 @@ class MyLevitonSession:
         retried, because a command must never be sent twice."""
         return await self._http.send(
             "PATCH",
-            f"/IotSwitches/{switch_id}",
+            _switch_path(switch_id),
             token=token,
             body=body,
             time_limit=time_limit,

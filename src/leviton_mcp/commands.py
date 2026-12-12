@@ -31,19 +31,40 @@ FORMS = (
     "Give one of: `device`; `device` and `room` (for two devices with the same name); "
     "`kind` and `room`; or `kind` alone for the whole home."
 )
-CONFIRMATION_NOTE = (
-    "Unconfirmed means the cloud accepted the command but the device's own message did "
-    "not arrive within 5 seconds. In testing this happened for about a third of commands "
-    "that did work, so it does not mean the command failed. The device list changes as "
-    "soon as the cloud accepts a command, so it cannot show whether the device changed. "
-    "Do not resend on your own: tell the owner, who can check the device."
+# Each note is given only when an outcome it describes occurred, and says no more than
+# is known for that outcome.
+CONFIRMATION_NOTE = (  # no_device_message, no_live_connection, live_connection_lost
+    "For the devices unconfirmed with no_device_message, no_live_connection or "
+    "live_connection_lost, the cloud accepted the command but the device's own message "
+    "was not received within 5 seconds. In testing this happened for about a third of "
+    "commands that did work, so it does not mean the command failed. The device list "
+    "changes as soon as the cloud accepts a command, so it cannot show whether the device "
+    "changed. Do not resend on your own: tell the owner, who can check the device."
 )
+NO_ANSWER_NOTE = (  # no_answer_from_cloud
+    "For the devices unconfirmed with no_answer_from_cloud, the request reached the "
+    "network but the cloud did not answer, so whether the command was applied is not "
+    "known. Read the device's state with list_devices before sending another command, "
+    "and tell the owner. Do not resend on your own."
+)
+DIFFERENT_STATE_NOTE = (  # device_reported_different_state
+    "For the devices unconfirmed with device_reported_different_state, the cloud accepted "
+    "the command but the device's own message reported a different state. Tell the owner, "
+    "who can check the device. Do not resend on your own."
+)
+COULD_NOT_CONNECT_NOTE = (  # could_not_connect
+    "The server could not connect to the cloud, so the request that failed to connect was "
+    "not sent and changed nothing, and nothing was sent to the devices marked not_sent. "
+    "The home's or the server's internet connection may be down: tell the owner."
+)
+_ACCEPTED_REASONS = frozenset({"no_device_message", "no_live_connection", "live_connection_lost"})
 OFFLINE_NOTE = "The cloud shows these devices offline, so nothing was sent to them."
 NOT_SENT_NOTES = {
     "rate_limited": "The cloud started limiting requests",
     "sign_in_rejected": "The cloud rejected the sign-in for a request",
     "no_answer_from_cloud": "The cloud did not answer a request",
     "sign_in_failed": "The server could not sign in to send a request",
+    "could_not_connect": "The server could not connect to the cloud",
     "not_sendable": "The server could not send a request (see the server log)",
 }
 OUTCOME_ORDER = ("confirmed", "unconfirmed", "refused_offline", "skipped", "failed", "not_sent")
@@ -361,7 +382,11 @@ def _result(
                     f"The {stored} was stored, but the request to turn the device on could not "
                     "be sent."
                 )
-            elif order.then_turn_on and outcome.turn_on_sent:
+            elif (
+                order.then_turn_on
+                and outcome.turn_on_sent
+                and outcome.reason != "no_answer_from_cloud"  # not known to have happened
+            ):
                 entry["turned_on"] = True
         if (
             command == "turn_on"
@@ -389,8 +414,17 @@ def _result(
             f"Flame warning: {_name_text(flames)} {verb} {noun}, and a command to turn "
             f"{pronoun} on was sent. Tell the owner."
         )
-    if "unconfirmed" in counts:
+    reasons = {e.get("reason") for e in entries if e["outcome"] == "unconfirmed"}
+    if reasons & _ACCEPTED_REASONS:
         result["confirmation_note"] = CONFIRMATION_NOTE
+    if "no_answer_from_cloud" in reasons:
+        result["no_answer_note"] = NO_ANSWER_NOTE
+    if "device_reported_different_state" in reasons:
+        result["different_state_note"] = DIFFERENT_STATE_NOTE
+    if any(e.get("reason") == "could_not_connect" for e in entries) or (
+        stopped_by == "could_not_connect"
+    ):
+        result["could_not_connect_note"] = COULD_NOT_CONNECT_NOTE
     if "refused_offline" in counts:
         result["offline_note"] = OFFLINE_NOTE
     if "not_sent" in counts:

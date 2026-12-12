@@ -205,11 +205,11 @@ Nothing is ever resent. Each device in the result has one outcome:
 | Outcome | |
 |---|---|
 | `confirmed` | The cloud accepted every request, and the device's own message arrived. |
-| `unconfirmed` | Sent, but the device did not confirm. `no_device_message`: its message did not arrive within 5 seconds. `no_live_connection`: the live connection could not be opened. `live_connection_lost`: it closed during the command, before this device's wait ended. `no_answer_from_cloud`: the request timed out or the connection to the cloud failed, so whether it was applied is unknown. `device_reported_different_state`: the device's message contradicted the command. In testing the device's message was missing for about a third of commands that did work. |
+| `unconfirmed` | Sent, but the device did not confirm. `no_device_message`: its message did not arrive within 5 seconds. `no_live_connection`: the live connection could not be opened. `live_connection_lost`: it closed during the command, before this device's wait ended. `no_answer_from_cloud`: the request reached the network but the cloud did not answer, so whether it was applied is not known; read the device's state before sending another command. `device_reported_different_state`: the device's message contradicted the command. For `no_device_message`, `no_live_connection` and `live_connection_lost` the cloud accepted the command; in testing the device's message was missing for about a third of commands that did work. |
 | `refused_offline` | The cloud shows the device offline; nothing was sent. |
 | `skipped` | The command does not apply to this device in a kind target (`cannot_dim`, `no_speeds`); nothing was sent. |
 | `failed` | The cloud refused a request (`cloud_refused` with the HTTP status, `rate_limited`, `sign_in_rejected`, or `turned_on_refused` when a brightness or speed was stored but turning on was refused), or a brightness or speed was stored but the request to turn the device on could not be sent (`turn_on_not_sent`). |
-| `not_sent` | Nothing was sent to this device: an earlier device hit a rate limit, a rejected sign-in or no answer, so the rest were left alone; or the server could not sign in to send its request (`sign_in_failed`). |
+| `not_sent` | Nothing was sent to this device: an earlier device hit a rate limit, a rejected sign-in or no answer, so the rest were left alone; or the server could not sign in to send its request (`sign_in_failed`), or could not connect to the cloud at all (`could_not_connect`: nothing was written to the network, so nothing changed, and the rest are left alone too). |
 
 Turning on an open-flame appliance adds `flame_warning` to the result, whatever the
 outcome, for the assistant to pass on. It never blocks the command, and turning one

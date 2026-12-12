@@ -74,6 +74,21 @@ _LOGIN_BODY_KEYS = frozenset({"email", "password"})
 MIN_BRIGHTNESS, MAX_BRIGHTNESS = 1, 100
 
 
+# Failures that happen before any byte of the request is written: making the
+# connection, waiting for one from the pool, or a request that cannot be sent at all.
+_NOTHING_WRITTEN = (
+    httpx2.ConnectError,
+    httpx2.ConnectTimeout,
+    httpx2.PoolTimeout,
+    httpx2.UnsupportedProtocol,
+)
+
+
+class NotSent(HomeError):
+    """The request never left this machine: nothing was written to the network, so the
+    cloud cannot have applied it."""
+
+
 @dataclass(frozen=True)
 class Reply:
     status: int
@@ -143,7 +158,12 @@ class LevitonHttp:
         time_limit: float | None = None,
     ) -> Reply:
         """Send one request. *time_limit*, in seconds, replaces the default for this
-        request only."""
+        request only; connecting gets half of it, so that a cloud that cannot be reached
+        is told apart from one that does not answer.
+
+        Raises ``NotSent`` when nothing was written, and otherwise ``TIMEOUT`` or
+        ``SERVICE_UNAVAILABLE`` when the request may have reached the cloud.
+        """
         query = dict(query or {})
         check_allowed(method, path, query, body)
         headers = dict(_HEADERS)
@@ -156,8 +176,16 @@ class LevitonHttp:
                 params=query or None,
                 headers=headers,
                 json=body,
-                timeout=TIMEOUT_SECONDS if time_limit is None else time_limit,
+                timeout=_timeout(time_limit),
             )
+        except _NOTHING_WRITTEN as exc:
+            _LOGGER.warning("My Leviton could not be reached (%s)", type(exc).__name__)
+            code = (
+                errors.TIMEOUT
+                if isinstance(exc, httpx2.TimeoutException)
+                else (errors.SERVICE_UNAVAILABLE)
+            )
+            raise NotSent(code, "My Leviton could not be reached.") from None
         except httpx2.TimeoutException:
             raise HomeError(errors.TIMEOUT, "My Leviton did not answer in time.") from None
         except httpx2.HTTPError as exc:
@@ -173,3 +201,9 @@ class LevitonHttp:
 
     async def close(self) -> None:
         await self._client.aclose()
+
+
+def _timeout(time_limit: float | None) -> httpx2.Timeout:
+    if time_limit is None:
+        return httpx2.Timeout(TIMEOUT_SECONDS)
+    return httpx2.Timeout(time_limit, connect=time_limit / 2, pool=time_limit / 2)

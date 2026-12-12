@@ -32,7 +32,7 @@ from leviton_mcp.brand import (
     View,
 )
 from leviton_mcp.errors import HomeError
-from leviton_mcp.leviton.client import LevitonHttp, Reply
+from leviton_mcp.leviton.client import LevitonHttp, NotSent, Reply
 from leviton_mcp.leviton.confirmation import verdict
 from leviton_mcp.leviton.icons import kind_for
 from leviton_mcp.leviton.live import LiveConnection, SocketOpener, open_websocket
@@ -463,10 +463,19 @@ class MyLeviton:
                 code = exc.code if isinstance(exc, HomeError) else errors.TIMEOUT
                 _LOGGER.warning("A command request was not sent: no token (%s)", code)
                 return self._not_sent(plan, index, "sign_in_failed")
+            try:
+                self._session.check_command(plan.switch_id, body)  # the client's own guard
+            except HomeError as exc:
+                _LOGGER.error("A command request was not sent: %s", exc.code)
+                return self._not_sent(plan, index, "not_sendable")
             first_request()
             try:
                 async with asyncio.timeout(limit):
                     reply = await self._session.send_command(plan.switch_id, body, token, limit)
+            except NotSent:
+                # Nothing was written to the network, so nothing can have changed. The
+                # cloud cannot be reached: leave the rest alone too.
+                return self._not_sent(plan, index, "could_not_connect")
             except (HomeError, TimeoutError) as exc:
                 if isinstance(exc, HomeError) and exc.code not in _NO_ANSWER:
                     # Refused by this server before it reached the network.

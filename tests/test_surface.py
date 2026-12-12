@@ -169,7 +169,13 @@ async def test_the_server_instructions_say_what_clients_must_know():
         "only send a command the owner asked for in this conversation, once",
         "`appliance` includes open-flame appliances; `light` never includes an appliance",
         "`flame_warning` must always be passed on to the owner",
-        "`unconfirmed` is common even when the command worked",
+        "`unconfirmed` with `no_device_message`, `no_live_connection` or "
+        "`live_connection_lost` is common even when the command worked",
+        "`no_answer_from_cloud`: the cloud did not answer, so whether the command was "
+        "applied is not known. Read the device's state with `list_devices` before sending "
+        "another command",
+        "`could_not_connect`: the cloud could not be reached, so nothing was sent and "
+        "nothing changed",
         "Never resend on your own",
         "`refused_offline`: nothing was sent",
         "`COMMAND_LIMIT` means a runaway loop was suspected and nothing was sent",

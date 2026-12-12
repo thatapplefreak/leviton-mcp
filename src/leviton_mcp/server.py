@@ -47,9 +47,15 @@ through the My Leviton cloud.
 - Names must match the lists exactly (case is ignored). On a mismatch the error lists
   the real names: ask the owner which one they meant, and never pick a substitute.
 - A `flame_warning` must always be passed on to the owner.
-- `unconfirmed` is common even when the command worked. The device list follows the
-  cloud and cannot show whether the device changed. Never resend on your own: tell
-  the owner.
+- `unconfirmed` with `no_device_message`, `no_live_connection` or
+  `live_connection_lost` is common even when the command worked: the cloud accepted
+  it, but the device list follows the cloud and cannot show whether the device
+  changed. Never resend on your own: tell the owner.
+- `no_answer_from_cloud`: the cloud did not answer, so whether the command was
+  applied is not known. Read the device's state with `list_devices` before sending
+  another command, and tell the owner. Never resend on your own.
+- `could_not_connect`: the cloud could not be reached, so nothing was sent and
+  nothing changed. Tell the owner.
 - `refused_offline`: nothing was sent to that device.
 - `COMMAND_LIMIT` means a runaway loop was suspected and nothing was sent: stop and
   tell the owner.
@@ -235,7 +241,7 @@ def build_server(
         """Turns on one device, or every device of one kind in a room or the home.
         A fan comes on at its last speed. Turning on an open-flame appliance returns a
         flame warning that you must pass on to the owner. Each device's outcome says
-        whether the device confirmed it."""
+        whether the device confirmed it, and what is known when it did not."""
         return await commands.turn_on(device, room, kind)
 
     @mcp.tool(annotations=_COMMAND)
@@ -252,7 +258,8 @@ def build_server(
         ] = None,
     ) -> dict:
         """Turns off one device, or every device of one kind in a room or the home.
-        Each device's outcome says whether the device confirmed it."""
+        Each device's outcome says whether the device confirmed it, and what is known
+        when it did not."""
         return await commands.turn_off(device, room, kind)
 
     @mcp.tool(annotations=_COMMAND)
