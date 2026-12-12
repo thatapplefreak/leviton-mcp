@@ -297,6 +297,12 @@ class FakeCloud:
     # HTML page for 5xx), an httpx2 exception class to raise, or HANG. Once used up, the
     # GET is answered as usual.
     get_replies: dict[str, list[Any]] = field(default_factory=dict)
+    # Whether to answer GET /IotSwitches/{id}: the research harness reads a device that
+    # way; the server never may.
+    switch_reads: bool = False
+    # Whether one switch may get the same PATCH twice between reads of the switches: the
+    # harness's restore may resend a saved value; a command never may.
+    repeats_allowed: bool = False
     # Every request in order, for tests of ordering.
     timeline: Timeline = field(default_factory=lambda: Timeline())
     # The PATCHes since the last read of the switches: a command reads them fresh first.
@@ -351,7 +357,8 @@ class FakeCloud:
         self.sent.append(Sent(method, path, query, dict(request.headers), body))
         self.timeline.append((method, path) if body is None or method == "POST" else
                              (method, path, body))  # fmt: skip
-        if not is_confirmed(method, path):
+        harness_read = self.switch_reads and bool(re.fullmatch(r"/api/IotSwitches/[0-9]+", path))
+        if not is_confirmed(method, path) and not (method == "GET" and harness_read):
             raise AssertionError(f"request outside the confirmed list: {method} {path}")
         if request.url.host != "my.leviton.com" or request.url.scheme != "https":
             raise AssertionError(f"request to an unexpected host: {request.url.host}")
@@ -398,7 +405,7 @@ class FakeCloud:
         if request.headers.get("content-type") != "application/json":
             raise AssertionError("a switch PATCH without the JSON content type")
         sent = f"{switch_id} {json.dumps(body, sort_keys=True)}"
-        if sent in self._patched:
+        if sent in self._patched and not self.repeats_allowed:
             raise AssertionError(f"the same PATCH twice in one command: {sent}")
         self._patched.add(sent)
         replies = self.patch_replies.get(switch_id, [])
@@ -428,6 +435,8 @@ class FakeCloud:
         parts = path.removeprefix("/api/").split("/")
         if parts[0] == "Person":
             return ok(self.permissions)
+        if parts[0] == "IotSwitches":  # the research harness's direct read
+            return ok(self.switch(int(parts[1])))
         if parts[0] == "ResidentialAccounts":
             return ok([r for r in self.residences if str(r["residentialAccountId"]) == parts[1]])
         if parts[0] == "Residences" and parts[1].startswith("getAllEnergyConsumptionFor"):

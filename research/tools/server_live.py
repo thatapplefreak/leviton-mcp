@@ -1,28 +1,54 @@
-"""Drive the real server in-process against the real cloud, for two named switches only.
+"""Drive the real server in-process against the real cloud, on two named devices only.
 
-The server is built exactly as ``leviton_mcp.server.main`` builds it (real ``connect``,
-real timings, FastMCP's in-memory client as in the tests), with three things changed:
-
-- it uses a copy of the cached session in a temporary state directory, and cannot sign
-  in (no environment, no secrets file, ``op`` refused), so a rejected token stops it
-  without touching the real cache;
-- every HTTP request goes through a guard: no POST at all, GETs pass, and a PATCH is
-  sent only to one of the two switches named on the command line, only when the
-  server's own fresh read in the same tool call showed that switch with that exact name,
-  only with one confirmed single-field body (fan: 25/50/75/100), and only while that
-  switch has had fewer than 40 PATCHes in total (counted in <out>/counts.json, shared
-  with confirm_test.mjs);
-- the server opens no websocket; any attempt to open one is refused and logged
-  (``ws-refused``), so the log shows that none was opened.
+Run it only for a live check the owner has agreed to, on the two devices they named.
 
 usage (from the repo root):
-  uv run python research/tools/server_live.py <outDir> L:<id>=<name> F:<id>=<name> '<json calls>'
-where calls is a list of [tool, {arguments}]. Before and after each call both switches'
-REST records are read directly (GET only) and logged with the tool's result and timing.
+
+  uv run python research/tools/server_live.py --out <new folder> --room <room> \\
+      --light <light name> --fan <fan name> [--light-room <room>] [--fan-room <room>] \\
+      [--limit 12] [--dry-run] '<calls>'
+
+<calls> is a JSON list of [tool, {arguments}], for example
+  '[["list_devices", {}], ["turn_off", {"device": "<light name>"}]]'.
+A command tool may name only one of the two devices, with `device` (and optionally its
+`room`); kind targets and `set_device_kind` are refused before anything is sent.
+
+What it does:
+
+1. Refuses to start, sending nothing, if <new folder> exists, if a name does not match
+   exactly one device in its room (exact, case kept), if the light is a fan or the fan
+   is not one, or if either device's power and brightness cannot be read.
+2. Saves both devices' original power and brightness in <new folder>/original.json.
+3. Runs the calls through the server (built as ``leviton_mcp.server.main`` builds it,
+   using a copy of the cached token; it cannot sign in). Before and after each call
+   both devices are read directly (GET only). Everything goes to
+   <new folder>/run.jsonl. A read answered 5xx, or that cannot reach the cloud, is
+   retried with waits for up to 3 minutes; then the run stops.
+4. Always restores both devices, in a ``finally``, on every way out: the end of the
+   calls, an error, a refused request, the limit being reached, Ctrl-C. Each device
+   on its own (a failure on one does not skip the other), with the single-field PATCH
+   only: brightness first, then power, so a device that was off ends off. Reads and
+   the restore itself are retried as in 3. A fresh read then checks it.
+
+Its last lines are one per device: ``RESTORED <role>: <name>`` or
+``NOT RESTORED <role>: <name>``. Exit status: 0 when every call ran and both were
+restored; 2 when the run stopped early but both were restored; 1 when either was not
+restored, or it refused to start.
+
+Guards on every request the server sends: no method but GET and PATCH; a PATCH only to
+the two resolved devices, only when the server's own fresh read in the same call
+showed that device with that exact name, only with one confirmed single-field body
+(a fan: brightness 25, 50, 75 or 100), and only while that device has had fewer than
+``--limit`` command PATCHes in this run (default 12). The restore is not counted, so the
+limit can never refuse it; it may send only the saved values to the two devices. Any
+websocket is refused and logged (``ws-refused``). The token is never printed or
+logged. ``--dry-run`` does everything but send PATCHes: the server's command requests
+are refused as "could not connect", and the restore only reads.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import importlib
 import json
@@ -31,6 +57,8 @@ import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -39,83 +67,224 @@ from fastmcp import Client
 
 from leviton_mcp.config import Settings
 from leviton_mcp.leviton import connect
+from leviton_mcp.leviton.adapter import Timings
+from leviton_mcp.redact import install_log_scrubbing, register_secret
 from leviton_mcp.server import build_server
 
-MAX_PER_DEVICE = 40
+LIMIT = 12
 FAN_LEVELS = (25, 50, 75, 100)
 BASE = "https://my.leviton.com/api"
+TOKEN_FILE = Path.home() / ".local/state/leviton-mcp/token.json"
+RETRY_FOR = 180.0  # seconds: how long a read or the restore keeps trying
+RETRY_WAIT = 5.0
+COMMANDS = {"turn_on", "turn_off", "set_brightness", "set_speed"}
+READS = {"list_devices", "what_is_on", "list_panels", "usage", "current_draw"}
+
+
+class Stop(Exception):
+    """The run cannot go on (or start)."""
 
 
 class Refused(httpx2.ConnectError):
     """Raised before anything is written: the server sees "could not connect"."""
 
 
+@dataclass
+class Target:
+    role: str  # "light" or "fan"
+    name: str
+    room: str
+    switch_id: str = ""
+    power: str | None = None  # as found before anything was sent
+    brightness: int | None = None
+
+    @property
+    def is_fan(self) -> bool:
+        return self.role == "fan"
+
+
 class Harness:
-    def __init__(self, out: Path, devices: dict[str, tuple[str, bool]]) -> None:
+    def __init__(
+        self,
+        out: Path,
+        targets: list[Target],
+        *,
+        limit: int = LIMIT,
+        dry_run: bool = False,
+        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        retry_for: float = RETRY_FOR,
+        retry_wait: float = RETRY_WAIT,
+        echo: Callable[[str], None] = print,
+    ) -> None:
         self.out = out
-        self.devices = devices  # id -> (name, is_fan)
-        self.counts_path = out / "counts.json"
-        self.log_path = out / f"server-{time.strftime('%Y%m%dT%H%M%S')}.jsonl"
-        self.names_seen: dict[str, str] = {}  # from the server's own read in this call
+        self.targets = targets
+        self.limit = limit
+        self.dry_run = dry_run
+        self.sleep, self.clock, self.echo = sleep, clock, echo
+        self.retry_for, self.retry_wait = retry_for, retry_wait
+        self.counts: dict[str, int] = {}  # command PATCHes per device in this run
+        self.names_seen: dict[str, Any] = {}  # from the server's own read in this call
         self.events: list[dict[str, Any]] = []
+        self.refused: str | None = None  # why a request was refused, once one was
 
     def log(self, **record: Any) -> None:
         record["t"] = time.time()
-        with self.log_path.open("a") as f:
+        with (self.out / "run.jsonl").open("a") as f:
             f.write(json.dumps(record, default=str) + "\n")
+
+    def target(self, switch_id: str) -> Target | None:
+        return next((t for t in self.targets if t.switch_id and t.switch_id == switch_id), None)
 
     def new_call(self) -> None:
         self.names_seen = {}
         self.events = []
 
-    def _bump(self, switch_id: str) -> None:
-        counts = json.loads(self.counts_path.read_text()) if self.counts_path.exists() else {}
-        n = counts.get(switch_id, 0) + 1
-        if n > MAX_PER_DEVICE:
-            raise RuntimeError(f"cap reached for {switch_id}")
-        counts[switch_id] = n
-        self.counts_path.write_text(json.dumps(counts))
+    def refuse(self, reason: str) -> None:
+        self.refused = self.refused or reason
+        self.log(kind="guard-refused", reason=reason)
+        self.echo(f"   GUARD REFUSED: {reason}")
 
-    def check_patch(self, path: str, content: bytes) -> str:
+    def check_command(self, path: str, content: bytes) -> str:
+        """A PATCH the server is about to send. Returns the switch ID; raises Refused."""
         prefix = "/api/IotSwitches/"
         switch_id = path.removeprefix(prefix)
-        if not path.startswith(prefix) or switch_id not in self.devices:
-            raise RuntimeError("PATCH to a switch that is not allowed")
-        name, is_fan = self.devices[switch_id]
-        if self.names_seen.get(switch_id) != name:
-            raise RuntimeError("PATCH without a fresh read showing the expected name")
-        body = json.loads(content)
-        if not isinstance(body, dict) or len(body) != 1:
-            raise RuntimeError("PATCH body is not one field")
-        ((field, value),) = body.items()
-        ok = (field == "power" and value in ("ON", "OFF")) or (
-            field == "brightness"
-            and type(value) is int
-            and (value in FAN_LEVELS if is_fan else 1 <= value <= 100)
-        )
-        if not ok:
-            raise RuntimeError(f"PATCH body refused: {body}")
-        self._bump(switch_id)
+        target = self.target(switch_id) if path.startswith(prefix) else None
+        try:
+            if target is None:
+                raise Stop("a PATCH to a device that is not one of the two")
+            if self.names_seen.get(switch_id) != target.name:
+                raise Stop("a PATCH without a fresh read showing the expected name")
+            body = json.loads(content)
+            if not isinstance(body, dict) or len(body) != 1:
+                raise Stop("a PATCH body that is not one field")
+            ((field, value),) = body.items()
+            ok = (field == "power" and value in ("ON", "OFF")) or (
+                field == "brightness"
+                and type(value) is int
+                and (value in FAN_LEVELS if target.is_fan else 1 <= value <= 100)
+            )
+            if not ok:
+                raise Stop(f"a PATCH body that is not allowed: {body}")
+            if self.counts.get(switch_id, 0) >= self.limit:
+                raise Stop(f"the {target.role}'s limit of {self.limit} PATCHes is reached")
+        except (Stop, ValueError) as exc:
+            self.refuse(str(exc))
+            raise Refused(str(exc)) from None
+        self.counts[switch_id] = self.counts.get(switch_id, 0) + 1
         return switch_id
+
+    def check_restore(self, target: Target, body: dict[str, Any]) -> None:
+        """The restore may send only a saved value to one of the two devices."""
+        if target not in self.targets or not target.switch_id:
+            raise Stop("a restore to a device that is not one of the two")
+        if body not in ({"power": target.power}, {"brightness": target.brightness}):
+            raise Stop("a restore body that is not a saved value")
+        if target.power not in ("ON", "OFF") or not _brightness(target.brightness):
+            raise Stop("no saved value to restore")
+
+    async def retrying(
+        self, what: str, attempt: Callable[[], Awaitable[httpx2.Response]]
+    ) -> httpx2.Response:
+        """*attempt* until it is answered below 500, waiting between tries, for up to
+        ``retry_for`` seconds."""
+        deadline = self.clock() + self.retry_for
+        while True:
+            try:
+                response = await attempt()
+                if response.status_code < 500:
+                    return response
+                problem = f"HTTP {response.status_code}"
+            except httpx2.TransportError as exc:
+                problem = type(exc).__name__
+            if self.clock() + self.retry_wait > deadline:
+                raise Stop(f"{what}: {problem}, still after {self.retry_for:.0f} s")
+            self.echo(f"   {what}: {problem}; trying again in {self.retry_wait:.0f} s")
+            self.log(kind="retry", what=what, problem=problem)
+            await self.sleep(self.retry_wait)
+
+    async def read(self, raw: httpx2.AsyncClient, token: str, target: Target) -> dict[str, Any]:
+        """The device's record, read directly. Raises Stop if it cannot be read or no
+        longer has the expected name."""
+        response = await self.retrying(
+            f"read {target.role}",
+            lambda: raw.get(f"/IotSwitches/{target.switch_id}", headers={"Authorization": token}),
+        )
+        if response.status_code != 200:
+            raise Stop(f"read {target.role}: HTTP {response.status_code}")
+        try:
+            record = response.json()
+        except ValueError:
+            raise Stop(f"read {target.role}: not JSON") from None
+        if not isinstance(record, dict) or str(record.get("id")) != target.switch_id:
+            raise Stop(f"read {target.role}: not the device's record")
+        if record.get("name") != target.name:
+            raise Stop(f"read {target.role}: it no longer has the expected name")
+        return record
+
+    async def restore_one(self, raw: httpx2.AsyncClient, token: str, target: Target) -> bool:
+        """Put one device back to its saved power and brightness, and check it."""
+        try:
+            record = await self.read(raw, token, target)
+            if record.get("brightness") != target.brightness:
+                await self._restore_patch(raw, token, target, {"brightness": target.brightness})
+                record = await self.read(raw, token, target)
+            if record.get("power") != target.power:
+                await self._restore_patch(raw, token, target, {"power": target.power})
+            record = await self.read(raw, token, target)
+            restored = (record.get("power"), record.get("brightness")) == (
+                target.power,
+                target.brightness,
+            )
+            found = {"power": record.get("power"), "brightness": record.get("brightness")}
+        except Exception as exc:  # anything: the other device must still be restored
+            self.echo(f"   restore {target.role} failed: {exc}")
+            restored, found = False, None
+        self.log(kind="restore", role=target.role, restored=restored, found=found)
+        return restored
+
+    async def _restore_patch(
+        self, raw: httpx2.AsyncClient, token: str, target: Target, body: dict[str, Any]
+    ) -> None:
+        self.check_restore(target, body)
+        self.log(kind="restore-patch", role=target.role, body=body, dry_run=self.dry_run)
+        if self.dry_run:
+            return
+        # Resending the same saved value is safe, so a restore that got no answer is
+        # tried again, unlike a command.
+        response = await self.retrying(
+            f"restore {target.role}",
+            lambda: raw.patch(
+                f"/IotSwitches/{target.switch_id}", json=body, headers={"Authorization": token}
+            ),
+        )
+        if response.status_code != 200:
+            raise Stop(f"restore {target.role}: HTTP {response.status_code}")
+
+
+def _brightness(value: Any) -> bool:
+    return type(value) is int and 1 <= value <= 100
 
 
 class GuardTransport(httpx2.AsyncBaseTransport):
-    def __init__(self, harness: Harness) -> None:
+    """Every request the server sends passes here first."""
+
+    def __init__(self, harness: Harness, inner: httpx2.AsyncBaseTransport) -> None:
         self.h = harness
-        self.inner = httpx2.AsyncHTTPTransport(trust_env=False)
+        self.inner = inner
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         method, path = request.method, request.url.path
         switch_id = None
-        try:
-            if method == "PATCH":
-                switch_id = self.h.check_patch(path, request.content)
-            elif method != "GET":
-                raise RuntimeError(f"{method} refused")
-        except Exception as exc:
-            self.h.log(kind="guard-refused", method=method, reason=str(exc))
-            print("   GUARD REFUSED", method, exc)
-            raise Refused(str(exc), request=request) from None
+        if method == "PATCH":
+            switch_id = self.h.check_command(path, request.content)
+            if self.h.dry_run:
+                self.h.log(kind="dry-run", switch=switch_id, body=json.loads(request.content))
+                self.h.echo(f"   DRY RUN: not sent {json.loads(request.content)}")
+                raise Refused("dry run")
+        elif method != "GET":
+            self.h.refuse(f"{method} refused")
+            raise Refused(f"{method} refused")
         started = time.time()
         response = await self.inner.handle_async_request(request)
         raw = await response.aread()
@@ -123,7 +292,7 @@ class GuardTransport(httpx2.AsyncBaseTransport):
         if method == "GET" and path.endswith("/iotSwitches") and response.status_code == 200:
             for record in json.loads(raw):
                 self.h.names_seen[str(record.get("id"))] = record.get("name")
-        event = {
+        event: dict[str, Any] = {
             "method": method,
             "status": response.status_code,
             "start": started,
@@ -148,7 +317,7 @@ def refuse_websockets(harness: Harness) -> None:
 
     def refuse(*args: Any, **kwargs: Any) -> Any:
         harness.log(kind="ws-refused")
-        print("   WEBSOCKET REFUSED")
+        harness.echo("   WEBSOCKET REFUSED")
         raise RuntimeError("the server must not open a websocket")
 
     for name in ("websockets", "websockets.asyncio.client", "websockets.sync.client"):
@@ -162,56 +331,144 @@ def refuse_op(reference: str, token: str | None = None) -> str:
     raise RuntimeError("op must not be called")
 
 
-async def read_raw(raw: httpx2.AsyncClient, token: str, switch_id: str) -> dict[str, Any]:
-    for _ in range(4):  # a passing 5xx from the cloud is retried; a GET changes nothing
-        r = await raw.get(f"{BASE}/IotSwitches/{switch_id}", headers={"Authorization": token})
-        if r.status_code < 500:
-            break
-        await asyncio.sleep(2)
-    if r.status_code != 200:
-        raise RuntimeError(f"raw GET answered {r.status_code}: stopping")
-    return r.json()
+def check_calls(calls: Any, targets: list[Target]) -> list[tuple[str, dict[str, Any]]]:
+    """The calls, if every one is a read or a command naming one of the two devices."""
+    if not isinstance(calls, list):
+        raise Stop("the calls must be a JSON list")
+    checked = []
+    for call in calls:
+        if not (isinstance(call, list) and len(call) == 2 and isinstance(call[1], dict)):
+            raise Stop("each call must be [tool, {arguments}]")
+        tool, arguments = call
+        if tool in COMMANDS:
+            target = next((t for t in targets if t.name == arguments.get("device")), None)
+            if target is None or "kind" in arguments:
+                raise Stop(f"{tool} must name one of the two devices with `device`")
+            if arguments.get("room", target.room) != target.room:
+                raise Stop(f"{tool} names another room")
+            extra = set(arguments) - {"device", "room", "brightness", "speed"}
+            if extra:
+                raise Stop(f"{tool} has arguments that are not allowed: {sorted(extra)}")
+        elif tool not in READS:
+            raise Stop(f"{tool} is not allowed")
+        checked.append((tool, arguments))
+    return checked
 
 
-async def main(out: Path, specs: list[str], calls: list[list[Any]]) -> None:
-    devices: dict[str, tuple[str, bool]] = {}
-    for spec in specs:
-        role, _, rest = spec.partition(":")
-        switch_id, _, name = rest.partition("=")
-        devices[switch_id] = (name, role == "F")
-    harness = Harness(out, devices)
+async def resolve(brand: Any, harness: Harness, raw: httpx2.AsyncClient, token: str) -> None:
+    """Find both devices by name and room, and save their original state."""
+    home = await brand.read_home()
+    for target in harness.targets:
+        matches = [d for d in home.devices if d.name == target.name and d.room == target.room]
+        if len(matches) != 1:
+            raise Stop(f"{len(matches)} devices match the {target.role}'s name in its room")
+        (device,) = matches
+        if (device.control == "fan_speeds") != target.is_fan:
+            raise Stop(f"the {target.role} is {'not ' if target.is_fan else ''}a fan")
+        target.switch_id = device.key
+    if harness.targets[0].switch_id == harness.targets[1].switch_id:
+        raise Stop("the light and the fan are the same device")
+    for target in harness.targets:
+        record = await harness.read(raw, token, target)
+        if record.get("power") not in ("ON", "OFF") or not _brightness(record.get("brightness")):
+            raise Stop(f"the {target.role}'s power and brightness cannot be saved")
+        target.power, target.brightness = record["power"], record["brightness"]
+    original = {t.role: {"power": t.power, "brightness": t.brightness} for t in harness.targets}
+    (harness.out / "original.json").write_text(json.dumps(original, indent=2))
+    harness.log(kind="original", **original)
+
+
+async def run(
+    args: argparse.Namespace,
+    *,
+    inner: httpx2.AsyncBaseTransport | None = None,
+    token_file: Path = TOKEN_FILE,
+    timings: Timings | None = None,
+    **harness_options: Any,
+) -> int:
+    """The whole run. Returns the exit status. *inner* replaces the network in tests."""
+    echo = harness_options.get("echo", print)
+    targets = [
+        Target("light", args.light, args.light_room or args.room),
+        Target("fan", args.fan, args.fan_room or args.room),
+    ]
+    out = Path(args.out)
+    try:
+        calls = check_calls(json.loads(args.calls), targets)
+        out.mkdir(parents=True, exist_ok=False)
+    except (Stop, ValueError, FileExistsError) as exc:
+        echo(f"NOT STARTED: {exc}")
+        return 1
+    harness = Harness(out, targets, limit=args.limit, dry_run=args.dry_run, **harness_options)
+    refuse_websockets(harness)
 
     tmp = Path(tempfile.mkdtemp(prefix="leviton-live-"))
     os.chmod(tmp, 0o700)
     settings = Settings(config_dir=tmp / "config", state_dir=tmp / "state")
     settings.state_dir.mkdir(mode=0o700, parents=True)
-    real_token = Path.home() / ".local/state/leviton-mcp/token.json"
-    shutil.copyfile(real_token, settings.token_path)
+    shutil.copyfile(token_file, settings.token_path)
     os.chmod(settings.token_path, 0o600)
     token = json.loads(settings.token_path.read_text())["id"]
-    refuse_websockets(harness)
+    install_log_scrubbing()
+    register_secret(token)
 
+    network = inner or httpx2.AsyncHTTPTransport(trust_env=False)
     brand = connect(
         settings,
-        transport=GuardTransport(harness),
+        transport=GuardTransport(harness, network),
         env={},
         op_reader=refuse_op,
+        timings=timings,
     )
-    server = build_server(brand, settings)
-    pick = ("power", "brightness", "lastUpdated", "rssi")
+    raw = httpx2.AsyncClient(base_url=BASE, transport=network, trust_env=False, timeout=30)
     try:
-        async with Client(server) as client, httpx2.AsyncClient(trust_env=False) as raw:
+        try:
+            await resolve(brand, harness, raw, token)
+        except Exception as exc:
+            echo(f"NOT STARTED: {exc}")
+            return 1
+        stopped = await _calls(brand, settings, harness, raw, token, calls)
+        restored = await _restore(harness, raw, token)
+    finally:
+        await raw.aclose()
+        await brand.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+    for target in targets:
+        echo(f"{'RESTORED' if restored[target.role] else 'NOT RESTORED'} {target.role}: "
+             f"{target.name}")  # fmt: skip
+    if not all(restored.values()):
+        return 1
+    return 2 if stopped else 0
+
+
+async def _restore(harness: Harness, raw: httpx2.AsyncClient, token: str) -> dict[str, bool]:
+    restored = {}
+    for target in harness.targets:
+        restored[target.role] = await harness.restore_one(raw, token, target)
+    return restored
+
+
+async def _calls(
+    brand: Any,
+    settings: Settings,
+    harness: Harness,
+    raw: httpx2.AsyncClient,
+    token: str,
+    calls: list[tuple[str, dict[str, Any]]],
+) -> bool:
+    """Run the calls. Returns True if the run stopped before the end. Never raises,
+    so the restore always follows; Ctrl-C arrives here as a cancellation."""
+    pick = ("power", "brightness")
+    try:
+        async with Client(build_server(brand, settings)) as client:
             for tool, arguments in calls:
                 harness.new_call()
-                before = {i: await read_raw(raw, token, i) for i in devices}
-                for i, record in before.items():
-                    if record.get("name") != devices[i][0]:
-                        raise RuntimeError(f"{i} no longer has the expected name: stopping")
+                before = {t.role: await harness.read(raw, token, t) for t in harness.targets}
                 started = time.time()
                 result = await client.call_tool(tool, arguments, raise_on_error=False)
                 took = time.time() - started
                 events = list(harness.events)
-                after = {i: await read_raw(raw, token, i) for i in devices}
+                after = {t.role: await harness.read(raw, token, t) for t in harness.targets}
                 payload = result.content[0].text if result.is_error else result.structured_content
                 patches = [
                     {
@@ -219,7 +476,7 @@ async def main(out: Path, specs: list[str], calls: list[list[Any]]) -> None:
                         "status": e["status"],
                         "ms": round((e["end"] - e["start"]) * 1000),
                         "at": round(e["start"] - started, 2),
-                        "switch": e["switch"],
+                        "role": harness.target(e["switch"]).role,  # type: ignore[union-attr]
                     }
                     for e in events
                     if e.get("method") == "PATCH"
@@ -232,23 +489,44 @@ async def main(out: Path, specs: list[str], calls: list[list[Any]]) -> None:
                     is_error=result.is_error,
                     result=payload,
                     patches=patches,
-                    before={i: {k: r.get(k) for k in pick} for i, r in before.items()},
-                    after={i: {k: r.get(k) for k in pick} for i, r in after.items()},
+                    before={r: {k: v.get(k) for k in pick} for r, v in before.items()},
+                    after={r: {k: v.get(k) for k in pick} for r, v in after.items()},
                     events=events,
                 )
-                print(f"== {tool} {json.dumps(arguments)}  {took:.2f}s  error={result.is_error}")
-                print("   result:", json.dumps(payload)[:1500])
-                print("   patches:", json.dumps(patches))
-                for i in devices:
-                    b, a = before[i], after[i]
-                    print(
-                        f"   {devices[i][0][-4:]}: {b['power']}/{b['brightness']} -> {a['power']}/{a['brightness']}"
-                    )
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+                harness.echo(f"== {tool} {json.dumps(arguments)}  {took:.2f}s  "
+                             f"error={result.is_error}")  # fmt: skip
+                harness.echo(f"   result: {json.dumps(payload)[:1500]}")
+                harness.echo(f"   patches: {json.dumps(patches)}")
+                for role in before:
+                    b, a = before[role], after[role]
+                    harness.echo(f"   {role}: {b['power']}/{b['brightness']} -> "
+                                 f"{a['power']}/{a['brightness']}")  # fmt: skip
+                if harness.refused:
+                    raise Stop(f"a request was refused: {harness.refused}")
+    except asyncio.CancelledError:
+        harness.echo("STOPPED: interrupted")
+        harness.log(kind="stopped", reason="interrupted")
+        return True
+    except Exception as exc:
+        harness.echo(f"STOPPED: {exc}")
+        harness.log(kind="stopped", reason=str(exc))
+        return True
+    return False
+
+
+def parse(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Drive the server against two real devices.")
+    parser.add_argument("--out", required=True, help="a new folder for the log")
+    parser.add_argument("--room", required=True, help="the devices' room")
+    parser.add_argument("--light", required=True, help="the light's exact name")
+    parser.add_argument("--fan", required=True, help="the fan's exact name")
+    parser.add_argument("--light-room", help="the light's room, if not --room")
+    parser.add_argument("--fan-room", help="the fan's room, if not --room")
+    parser.add_argument("--limit", type=int, default=LIMIT, help="command PATCHes per device")
+    parser.add_argument("--dry-run", action="store_true", help="send no PATCH at all")
+    parser.add_argument("calls", help="JSON list of [tool, {arguments}]")
+    return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
-    out_dir = Path(sys.argv[1])
-    out_dir.mkdir(parents=True, exist_ok=True)
-    asyncio.run(main(out_dir, sys.argv[2:4], json.loads(sys.argv[4])))
+    sys.exit(asyncio.run(run(parse(sys.argv[1:]))))
