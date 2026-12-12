@@ -257,6 +257,24 @@ The per-device `energyConsumptionFor*` endpoints were not needed and remain unex
 - Every notification's `data` also repeats housekeeping fields (`timeZoneName`, `dstStart`, `dstEnd`, `lat`, `long`,
   `canSetLevel`, …), so only treat `power`, `brightness`, `connected`, `motionOccupied` and similar as real changes.
 
+### What changes made at the device look like (passive listen, 2026-12-12)
+
+✅ A read-only listener subscribed to every switch for 15 minutes while the home was in normal use and sent nothing but
+the sign-in and subscriptions. Nine notifications arrived from four devices, all `event: "saved"`:
+
+- A change made at the device (a press, a dimming, a motion sensor acting) is pushed with the fields that changed:
+  `{"power": …}`, `{"brightness": …}`, or both. A dimming arrived as two messages a second apart.
+- **None carried `client_id`.** Every echo of a cloud command seen so far did. So `client_id` separates "sent through the
+  cloud API" from "happened at the device".
+- Motion-sensing dimmers push `motionOccupied` (`true` / `false`) in the same message as the `power` change it caused:
+  occupied with power ON, empty with power OFF. Some also carried `brightness`, `rssi` or `chgReason` (13 was seen with
+  motion; 3 was seen earlier after cloud commands).
+- As before, each message repeats housekeeping fields (time zone, coordinates, `canSetLevel`, `lastUpdated`), which
+  are not changes.
+
+Not established: whether a command from the brand's own app or a schedule carries `client_id` (expected, unverified),
+what the `chgReason` values mean, and whether `motionOccupied` is ever pushed without a `power` change.
+
 ## Still open (each needs a write, so needs the owner's go-ahead)
 
 - What a fan or dimmer physically does when given an out-of-range or in-between `brightness`, and whether a light that
