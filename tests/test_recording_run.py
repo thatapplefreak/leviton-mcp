@@ -54,7 +54,7 @@ async def test_a_full_run_sends_only_confirmed_frames_and_logs_nothing_sensitive
             live.current.drop(1011)
             await eventually(lambda: len(live.sockets) == 2 and live.current.subscribed)
             clock.now = clock.now.replace(month=5, day=8, hour=15, minute=0)  # token due
-            await eventually(lambda: len(live.sockets) == 3 and live.current.subscribed)
+            await eventually(lambda: len(lines_of(settings, "window_started")) == 3)
             await data(client, "history")
             await data(client, "occupancy")
     assert [line["reason"] for line in lines_of(settings, "window_ended")] == [
@@ -88,7 +88,8 @@ async def test_a_full_run_sends_only_confirmed_frames_and_logs_nothing_sensitive
     # The history holds names, as it must, but never the marker or a raw message.
     text = settings.history_path.read_text()
     assert MARKER not in text and "rssi" not in text and "client_id" not in text
-    assert all(json.loads(line) for line in text.splitlines())
+    # Every line is a JSON object, apart from the empty lines that prove it writable.
+    assert all(json.loads(line) for line in text.splitlines() if line)
 
 
 async def test_no_result_of_the_new_tools_holds_a_key(live, cloud, settings, make_recording_server):

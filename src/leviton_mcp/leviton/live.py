@@ -158,6 +158,9 @@ class _Counts:
 
 
 _END = object()
+# What a notification showed: key, on, brightness, speed, speed exact, occupied, the raw
+# brightness value, and whether it carried the cloud client marker.
+_Seen = tuple[str, bool | None, int | None, Any, bool, bool | None, int | None, bool]
 
 
 class LevitonFeed:
@@ -220,6 +223,18 @@ class LevitonFeed:
             asyncio.create_task(self._read(), name="live-read"),
             asyncio.create_task(self._check_token(), name="live-token-check"),
         ]
+        for task in self._tasks:
+            task.add_done_callback(self._task_ended)
+
+    def _task_ended(self, task: asyncio.Task[None]) -> None:
+        """A safeguard: if either task stops for any reason while the feed is open, the
+        feed ends, so a window never outlives the code that proves it."""
+        if self._reason is not None:
+            return
+        problem = None if task.cancelled() else task.exception()
+        _LOGGER.error("A live connection task stopped (%s); closing",
+                      type(problem).__name__ if problem else "no error")  # fmt: skip
+        self._end("connection_lost")
 
     # --- brand.LiveFeed ------------------------------------------------------------------
 
@@ -325,33 +340,59 @@ class LevitonFeed:
                 self._end("connection_lost")
                 return
             at = self._clock()
-            if not isinstance(raw, str) or len(raw) > MAX_FRAME:
-                _LOGGER.warning("A live connection frame was binary or too large; closing")
+            try:
+                await self._take(raw, at)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # A message this code cannot handle: what it showed is unknown, so the
+                # window ends here and the recorder reconnects with its backoff.
+                _LOGGER.error("A live connection message could not be handled (%s); closing",
+                              type(exc).__name__)  # fmt: skip
                 self._end("connection_lost")
                 return
-            message = _parse(raw)
-            if message is None:
-                self._counts.unreadable += 1
-                self._put(Alive(at))
-                continue
-            kind = message.get("type")
-            withdrawn = kind == "challenge" or (
-                kind == "status" and message.get("status") in ("not ready", "unauthorized")
-            )
-            if withdrawn:
-                self._put(Alive(at))
-                _LOGGER.warning("The live connection's sign-in was withdrawn")
-                self._end("sign_in_withdrawn")
-                return
-            item = self._observation(message, at) if kind == "notification" else None
-            self._put(item or Alive(at))
+
+    async def _take(self, raw: Any, at: datetime) -> None:
+        if not isinstance(raw, str) or len(raw) > MAX_FRAME:
+            _LOGGER.warning("A live connection frame was binary or too large; closing")
+            self._end("connection_lost")
+            return
+        message = _parse(raw)
+        if message is None:
+            self._counts.unreadable += 1
+            self._put(Alive(at))
+            return
+        kind = message.get("type")
+        withdrawn = kind == "challenge" or (
+            kind == "status" and message.get("status") in ("not ready", "unauthorized")
+        )
+        if withdrawn:
+            self._put(Alive(at))
+            _LOGGER.warning("The live connection's sign-in was withdrawn")
+            self._end("sign_in_withdrawn")
+            return
+        seen = self._observation(message) if kind == "notification" else None
+        if seen is None:
+            self._put(Alive(at))
+            return
+        key, on, brightness, speed, exact, occupied, level, marked = seen
+        source: Source = "no_cloud_client"
+        if marked:  # the marker's value is never read, stored or logged
+            matched = await self._matches_journal(key, at, on, level)
+            source = "this_server" if matched else "cloud_client"
+        self._put(Observation(at, key, source, on, brightness, speed, exact, occupied))
 
     async def _check_token(self) -> None:
         """Every so often, ask the session for its token (it signs in only when the token
         is due, as any read would). A different token ends the feed: what the service
-        does to an open connection when the token is renewed is not known."""
+        does to an open connection when the token is renewed is not known. After a failed
+        sign-in, no check is made for 15 minutes, so a failing login is tried at most
+        four times an hour from here."""
         while self._reason is None:
             await asyncio.sleep(self._timings.token_check)
+            retry_at = self._session.sign_in_retry_at()
+            if retry_at is not None and retry_at > self._clock():
+                continue
             try:
                 async with asyncio.timeout(self._timings.token_check_limit):
                     token, _ = await self._session.live_sign_in()
@@ -364,7 +405,9 @@ class LevitonFeed:
                 self._end("token_renewed")
                 return
 
-    def _observation(self, message: dict[str, Any], at: datetime) -> Observation | None:
+    def _observation(self, message: dict[str, Any]) -> _Seen | None:
+        """What a notification shows about a device of the latest read, or None. Values
+        that cannot be used are skipped and counted, never trusted."""
         notification = message.get("notification")
         if not isinstance(notification, dict):
             self._counts.unreadable += 1
@@ -406,19 +449,18 @@ class LevitonFeed:
                 self._counts.bad_values += 1
         if on is None and brightness is None and speed is None and occupied is None:
             return None  # housekeeping only
-        source: Source = "no_cloud_client"
-        if "client_id" in data:  # its value is never read, stored or logged
-            source = "this_server" if self._matches_journal(key, at, on, level) else "cloud_client"
-        return Observation(at, key, source, on, brightness, speed, exact, occupied)
+        return key, on, brightness, speed, exact, occupied, level, "client_id" in data
 
-    def _matches_journal(self, key: str, at: datetime, on: bool | None, level: int | None) -> bool:
+    async def _matches_journal(
+        self, key: str, at: datetime, on: bool | None, level: int | None
+    ) -> bool:
         """Whether a request this server sent for *key* at most 10 s before *at*, not yet
         matched, asked for what the message shows. Uses the entry up."""
         if self._journal is None:
             return False
         for old in [e for e in self._consumed if at - e.at > LIFE]:
             self._consumed.discard(old)
-        for entry in self._journal.read():
+        for entry in await asyncio.to_thread(self._journal.read):
             if entry.key != key or entry in self._consumed:
                 continue
             if not timedelta(0) <= at - entry.at <= MATCH_WINDOW:
@@ -453,11 +495,14 @@ def _parse(raw: Any) -> dict[str, Any] | None:
 
 
 def _level(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    """A whole number from 0 to 100, or None. Never raises, whatever the value."""
+    if isinstance(value, bool):
         return None
-    if not math.isfinite(value) or not float(value).is_integer() or not 0 <= value <= 100:
-        return None
-    return int(value)
+    if isinstance(value, int):
+        return value if 0 <= value <= 100 else None
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value) if 0 <= value <= 100 else None
+    return None
 
 
 def _log_close(exc: BaseException, when: str) -> None:

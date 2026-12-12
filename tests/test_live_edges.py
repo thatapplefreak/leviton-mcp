@@ -94,7 +94,7 @@ async def test_the_http_apps_lifespan_runs_one_recorder(
     auth = http.build_auth(http_settings, OAuthSecrets("Ov23liFAKE", FAKE_CLIENT_SECRET), "k" * 64)
     server = build_server(
         make_recorder_brand(), http_settings, auth, clock=clock, recording=True, sleep=sleep,
-        recorder_timings=RECORD_FAST,
+        recorder_timings=RECORD_FAST, monotonic=clock.monotonic,
     )  # fmt: skip
     app = http.http_app(server, http_settings)
     async with serving(app) as web:

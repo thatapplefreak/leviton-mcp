@@ -97,14 +97,23 @@ def no_network(monkeypatch):
 
 
 class FakeClock:
+    """The wall clock, and a monotonic clock beside it. ``advance`` moves both, as time
+    passing does; setting ``now`` directly is a step of the wall clock only."""
+
     def __init__(self, now: datetime = NOW) -> None:
         self.now = now
+        self.elapsed = 0.0
 
     def __call__(self) -> datetime:
         return self.now
 
+    def monotonic(self) -> float:
+        return self.elapsed
+
     def advance(self, **delta: float) -> None:
-        self.now += timedelta(**delta)
+        step = timedelta(**delta)
+        self.now += step
+        self.elapsed += step.total_seconds()
 
 
 class FakeSleep:
@@ -116,12 +125,20 @@ class FakeSleep:
         self.clock = clock
         self.delays: list[float] = []
         self.hold_after = hold_after
+        self._released: asyncio.Event | None = None
+
+    def release(self) -> None:
+        """Let a held wait finish, and stop holding."""
+        self.hold_after = 1_000_000
+        if self._released is not None:
+            self._released.set()
 
     async def __call__(self, seconds: float) -> None:
         self.delays.append(seconds)
-        self.clock.now += timedelta(seconds=seconds)
+        self.clock.advance(seconds=seconds)
         if len(self.delays) >= self.hold_after:
-            await asyncio.Event().wait()
+            self._released = asyncio.Event()
+            await self._released.wait()
         await asyncio.sleep(0)
 
 
@@ -246,6 +263,7 @@ def make_recording_server(settings, clock, sleep, make_recorder_brand) -> Callab
             recording=True,
             sleep=overrides.get("sleep", sleep),
             recorder_timings=overrides.get("recorder_timings", RECORD_FAST),
+            monotonic=clock.monotonic,
         )
 
     return make

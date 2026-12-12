@@ -155,6 +155,7 @@ async def test_a_window_ends_at_the_last_message_when_the_connection_drops(
         clock.advance(seconds=50)  # noticed later
         live.current.drop()
         await eventually(lambda: lines_of(settings, "window_ended"))
+        await eventually(lambda: sleep.delays)
     first = lines_of(settings, "window_ended")[0]
     assert first == {
         "t": "2026-03-10T21:20:40.000Z",
@@ -175,7 +176,7 @@ async def test_silence_ends_the_window_at_the_last_message(
     brand = make_recorder_brand(timings=dataclasses.replace(LIVE_FAST, silence=0.2))
     server = build_server(
         brand, settings, clock=clock, recording=True, sleep=lambda s: _hold(),
-        recorder_timings=RECORD_FAST,
+        recorder_timings=RECORD_FAST, monotonic=clock.monotonic,
     )  # fmt: skip
     async with Client(server):
         await started(settings)

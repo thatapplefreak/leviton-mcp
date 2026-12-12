@@ -32,6 +32,7 @@ from leviton_mcp.history_files import (
     Line,
     Window,
     held_by_another,
+    open_window_end,
     read_history,
     read_status,
     status_time,
@@ -43,6 +44,9 @@ from leviton_mcp.times import Clock, from_utc_text, local_text, zone
 from leviton_mcp.tools import KIND_FILTERS, folded, listing, record_result
 
 DEFAULT_PERIOD = timedelta(hours=24)
+# Another process rewrites its status every 60 s: three missed rewrites and it is not
+# taken to be monitoring any more.
+STATUS_STALE = timedelta(seconds=180)
 MAX_WINDOWS = 100
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 500
@@ -82,6 +86,10 @@ OCCUPANCY_READ_NOTE = (
 )
 NONE_REPORTS_NOTE = "No device in the home reports occupancy."
 NONE_IN_ROOM_NOTE = "No device in this room reports occupancy."
+STALE_NOTE = (
+    "The recording process has not updated its status since {since}; it may have stopped "
+    "or hung. Monitoring is not assumed after the last time it confirmed."
+)
 CHANGE_SETS = {
     "all": STATE_CHANGES | OCCUPANCY_CHANGES,
     "state": STATE_CHANGES,
@@ -102,6 +110,8 @@ class _View:
     state: str | None
     devices_not_monitored: int
     zone: ZoneInfo
+    problem: str | None = None  # why recording stopped, in general terms
+    stale_since: datetime | None = None  # the recording process's last status update
 
     @property
     def open_window(self) -> Window | None:
@@ -132,47 +142,49 @@ class HistoryTools:
         status = read_status(settings.monitoring_status_path)
         windows = windows_of(history.lines)
         recorder = self._recorder
+        problem = recorder.problem if recorder is not None else None
+        stale_since = None
         if recorder is not None and recorder.holds_lock:
             who = "this_process"
             monitoring_now = recorder.monitoring_now
             state = recorder.state
             not_monitored = recorder.devices_not_monitored
+            confirmed = recorder.confirmed_until
         else:
             who = "another_process" if held_by_another(settings.recorder_lock_path) else "none"
-            claimed = status_time(status, "window_started")
+            updated = status_time(status, "updated")
+            fresh = updated is not None and now - updated <= STATUS_STALE
+            if who == "another_process" and not fresh:
+                stale_since = updated
             monitoring_now = (
                 who == "another_process"
+                and fresh
                 and status is not None
                 and status.get("state") == "monitoring"
                 and bool(windows)
                 and windows[-1].end is None
-                and claimed == windows[-1].start
+                and status_time(status, "window_started") == windows[-1].start
             )
-            state = status.get("state") if status and who == "another_process" else "stopped"
-            raw = status.get("devices_not_monitored") if status else None
-            not_monitored = raw if type(raw) is int and who == "another_process" else 0
+            other = status if who == "another_process" else None
+            state = other.get("state") if other else "stopped"
+            raw = other.get("devices_not_monitored") if other else None
+            not_monitored = raw if type(raw) is int else 0
+            if other and isinstance(other.get("problem"), str):
+                problem = other["problem"]
+            confirmed = None
         covered = []
-        confirmed = status_time(status, "confirmed_until")
         for index, window in enumerate(windows):
             if window.end is not None:
                 covered.append(window.end)
                 continue
+            # Open in the file: covered only as far as proven.
             last = index == len(windows) - 1
-            if last and monitoring_now:
-                covered.append(now)
-                continue
-            claimed = status_time(status, "window_started") == window.start
-            end = confirmed if claimed and confirmed is not None else None
-            if end is None:
-                changes = [
-                    line.at
-                    for line in history.lines
-                    if line.type == "change" and line.at >= window.start
-                ]
-                end = max(changes, default=window.start)
-            end = max(end, window.start)
+            if last and monitoring_now and confirmed is not None:
+                end = max(confirmed, window.start)
+            else:
+                end = open_window_end(window, history.lines, status)
             covered.append(end)
-            if who == "none" or not last:
+            if not (last and who != "none"):
                 window.end, window.reason = end, "stopped_unexpectedly"
         time_zone = windows[-1].time_zone if windows else None
         if time_zone is None and recorder is not None:
@@ -187,6 +199,8 @@ class HistoryTools:
             None if monitoring_now else state,
             not_monitored,
             zone(time_zone),
+            problem,
+            stale_since,
         )
 
     # --- history ---------------------------------------------------------------------
@@ -474,6 +488,10 @@ def _monitoring(view: _View, start: datetime, end: datetime) -> dict[str, Any]:
         result["state"] = view.state
     if view.devices_not_monitored:
         result["devices_not_monitored"] = view.devices_not_monitored
+    if view.problem is not None:
+        result["problem"] = view.problem
+    if view.stale_since is not None:
+        result["status_note"] = STALE_NOTE.format(since=local_text(view.stale_since, local))
     return result
 
 

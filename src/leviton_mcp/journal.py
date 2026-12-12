@@ -11,7 +11,8 @@ appending process drops entries older than 10 minutes, rewriting the file in pla
 the same lock (never renaming it, so every process keeps locking the same file).
 
 Nothing here ever raises: a journal that cannot be written or read is a warning, and a
-command goes on unchanged. A journal others can read is not trusted: appending to it is
+command goes on unchanged. Its calls wait briefly for the lock, so callers run them off
+the event loop. A journal others can read is not trusted: appending to it is
 refused and readers ignore it.
 """
 
@@ -44,7 +45,7 @@ class JournalEntry:
     at: datetime
     key: str
     power: bool | None = None  # a power request: on (True) or off (False)
-    brightness: int | None = None  # a brightness (or speed level) request
+    brightness: int | None = None  # a brightness request (a fan's speed is sent as one)
 
 
 class _Shared(Exception):  # noqa: N818

@@ -12,11 +12,17 @@ devices are subscribed, and a device whose recorded state differs from the read 
 message for 5 minutes) means the connection missed something: that change is recorded as
 found in a read and the connection is renewed.
 
-A window always ends at the arrival time of the last message received on its connection,
-never at the time the problem was noticed. Reconnects back off 5 s, 30 s, 2 min, 5 min,
-then 15 min, and go back to the first step only after a connection has stayed ready for
-10 minutes. No two attempts start within 5 s of each other.
+A window always ends at the arrival time of the last message received on its connection
+(or, when the history stopped taking writes, at the last moment it took one), never at
+the time the problem was noticed. Reconnects back off 5 s, 30 s, 2 min, 5 min, then 15
+min, and go back to the first step only after a connection has stayed ready for 10
+minutes. No two attempts start within 5 s of each other. A history that cannot be
+written is a failure like any other: no connection is attempted until a real write
+proves it writable again, and the same backoff applies. After a failed sign-in, the
+recorder causes no other for 15 minutes. Intervals are measured on a monotonic clock, so
+a step of the wall clock cannot stretch or shrink them.
 
+All file work runs on one writer thread, in order, so the event loop never waits for it.
 Log lines carry counts, reason words and delays only: never a name, key, value or
 message.
 """
@@ -26,7 +32,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import Awaitable, Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -53,8 +61,8 @@ from leviton_mcp.history_files import (
     Line,
     RecorderLock,
     SharedFile,
+    open_window_end,
     read_status,
-    status_time,
     windows_of,
     write_status,
 )
@@ -63,15 +71,30 @@ from leviton_mcp.times import Clock, utc_text
 _LOGGER = logging.getLogger(__name__)
 
 Sleep = Callable[[float], Awaitable[None]]
+Monotonic = Callable[[], float]
 
 BACKOFF = (5.0, 30.0, 120.0, 300.0, 900.0)  # seconds; the last repeats
-RESET_AFTER = timedelta(minutes=10)  # ready this long: the backoff starts over
-FLOOR = timedelta(seconds=5)  # never two attempts closer than this
-PLANNED_EVERY = timedelta(minutes=10)  # at most one reconnect for a renewed token
+RESET_AFTER = 600.0  # seconds ready: the backoff starts over
+FLOOR = 5.0  # seconds: never two attempts closer than this
+PLANNED_EVERY = 600.0  # seconds: at most one reconnect for a renewed token
 QUIET = timedelta(minutes=5)  # a device with a message this recent is not reconciled
 SIGN_IN_STOPPED = frozenset(
     {errors.AUTH_FAILURE, errors.TWO_FACTOR_REQUIRED, errors.ACCOUNT_LOCKED, errors.RATE_LIMITED}
 )
+
+# Why this process is not recording, in general terms (no paths): shown by `history`.
+LOCK_PROBLEM = (
+    "This process cannot take the recorder lock, so it cannot record. See the server log."
+)
+SHARED_PROBLEM = (
+    "A history file is readable by others, so nothing is recorded until it is made private."
+)
+UNREADABLE_PROBLEM = "The history cannot be read, so nothing is recorded. See the server log."
+NOT_WRITABLE_PROBLEM = (
+    "The history cannot be written (for example, the disk is full), so nothing is being "
+    "recorded. The server keeps trying and resumes by itself."
+)
+CRASHED_PROBLEM = "Recording stopped after an unexpected error. See the server log."
 
 
 @dataclass(frozen=True)
@@ -80,10 +103,10 @@ class RecorderTimings:
 
     read: float = 60.0  # one home read
     refresh: float = 3600.0  # the home is read again, and reconciled
-    status: float = 60.0  # the status file is rewritten while a window is open
+    status: float = 60.0  # the status file is rewritten, whatever the recorder is doing
     prune: float = 3600.0
     lock_retry: float = 60.0  # another process records: try the lock again
-    history_retry: float = 60.0  # the history cannot be written: try again
+    history_retry: float = 60.0  # the history cannot be read at start-up: try again
     stop: float = 5.0  # shutdown, at most
 
 
@@ -109,14 +132,18 @@ class _Tracked:
         tracked.occupied = device.occupied
         return tracked
 
-    def adopt(self, device: Device) -> None:
-        """Take the device's name, room, kind and recorded state from a read."""
+    def rename(self, device: Device) -> None:
+        """Take the device's name, room, kind and control from a read, not its state."""
         self.name, self.room, self.kind, self.control = (
             device.name,
             device.room,
             device.kind,
             device.control,
         )
+
+    def adopt(self, device: Device) -> None:
+        """Take the device's name, room, kind and recorded state from a read."""
+        self.rename(device)
         self.on = device.on
         if device.control == "dimmer":
             self.brightness = device.brightness
@@ -136,7 +163,7 @@ class _Tracked:
             record["occupied"] = self.occupied
         return record
 
-    def level(self) -> dict[str, Any]:
+    def brightness_or_speed(self) -> dict[str, Any]:
         """The current brightness or speed, for a change that carries it."""
         if self.control == "dimmer" and self.brightness is not None:
             return {"brightness": self.brightness}
@@ -154,7 +181,7 @@ def _baseline_record(device: Device) -> dict[str, Any]:
 class _Window:
     start: datetime
     last_alive: datetime  # the last proof of life; the window ends here
-    last_written: datetime
+    last_written: datetime  # the last moment the history took a write
     tracked: dict[str, _Tracked] = field(default_factory=dict)
 
     @property
@@ -165,7 +192,7 @@ class _Window:
 @dataclass(frozen=True)
 class _Ended:
     reason: EndReason
-    ready_for: timedelta
+    ready_for: float  # seconds, on the monotonic clock
 
 
 class _Failed(Exception):  # noqa: N818
@@ -203,14 +230,17 @@ class Recorder:
         *,
         sleep: Sleep = asyncio.sleep,
         timings: RecorderTimings | None = None,
+        monotonic: Monotonic = time.monotonic,
     ) -> None:
         self._brand = brand
         self._settings = settings
         self._clock = clock
         self._sleep = sleep
+        self._monotonic = monotonic
         self._timings = timings or RecorderTimings()
         self._writer = HistoryWriter(settings.history_path)
         self._lock = RecorderLock(settings.recorder_lock_path)
+        self._files: ThreadPoolExecutor | None = None
         self._window: _Window | None = None
         self._pending_end: dict[str, Any] | None = None  # a window end not yet written
         self._state = "connecting"
@@ -218,6 +248,7 @@ class Recorder:
         self._status_failed = False
         self.time_zone: str | None = None
         self.devices_not_monitored = 0
+        self.problem: str | None = None  # why this process is not recording, if it is not
 
     # --- what the tools ask ----------------------------------------------------------
 
@@ -230,42 +261,70 @@ class Recorder:
         return self._window is not None
 
     @property
+    def confirmed_until(self) -> datetime | None:
+        """The last proven moment of the open window."""
+        window = self._window
+        return None if window is None else min(window.end, self._clock())
+
+    @property
     def state(self) -> str:
         return "monitoring" if self._window is not None else self._state
 
     # --- running ---------------------------------------------------------------------
 
     async def run(self) -> None:
-        prune: asyncio.Task[None] | None = None
+        self._files = ThreadPoolExecutor(max_workers=1, thread_name_prefix="history-writer")
+        tasks: list[asyncio.Task[None]] = []
         try:
             await self._take_lock()
             await self._start_up()
-            prune = asyncio.create_task(self._prune_every_hour(), name="history-prune")
+            tasks = [
+                asyncio.create_task(self._prune_every_hour(), name="history-prune"),
+                asyncio.create_task(self._heartbeat(), name="history-status"),
+            ]
             await self._connect_forever()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.problem = CRASHED_PROBLEM
+            _LOGGER.error("The recorder stopped unexpectedly (%s)", type(exc).__name__)
+            raise
         finally:
-            if prune is not None:
-                prune.cancel()
+            for task in tasks:
+                task.cancel()
+            for task in tasks:
                 with contextlib.suppress(BaseException):
-                    await prune
+                    await task
             if self._lock.held:
                 self._state, self._next_attempt = "stopped", None
-                self._write_status()
+                with contextlib.suppress(Exception):
+                    await self._write_status()
             self._lock.release()
+            self._files.shutdown(wait=False, cancel_futures=True)
+
+    async def _file[R](self, work: Callable[..., R], *args: Any) -> R:
+        """File work, on the writer thread, in order."""
+        if self._files is None:
+            raise RuntimeError("the recorder is not running")
+        return await asyncio.get_running_loop().run_in_executor(self._files, work, *args)
 
     async def _take_lock(self) -> None:
         told = False
         while True:
             try:
                 if self._lock.acquire():
+                    self.problem = None
                     _LOGGER.info("This process records the history")
                     return
                 if not told:
                     _LOGGER.warning("Another process is recording the history; this one will not")
                     told = True
             except SharedFile as shared:
+                self.problem = SHARED_PROBLEM
                 _LOGGER.error("%s %s is readable by others; not recording", shared.what,
                               shared.path.name)  # fmt: skip
             except OSError as exc:
+                self.problem = LOCK_PROBLEM
                 _LOGGER.error("The recorder lock could not be taken (%s)", type(exc).__name__)
             await asyncio.sleep(self._timings.lock_retry)
 
@@ -274,57 +333,82 @@ class Recorder:
         or cannot be read."""
         while True:
             try:
-                await asyncio.to_thread(self._recover)
-                await asyncio.to_thread(self._writer.prune, self._clock())
+                await self._file(self._recover)
+                await self._file(self._writer.prune, self._clock())
+                self.problem = None
                 return
             except SharedFile as shared:
+                self.problem = SHARED_PROBLEM
                 _LOGGER.error("%s %s is readable by others; not recording", shared.what,
                               shared.path.name)  # fmt: skip
             except HomeError as exc:
-                _LOGGER.error("Not recording: %s", exc.message)
+                self.problem = SHARED_PROBLEM if "readable by others" in exc.message else (
+                    UNREADABLE_PROBLEM
+                )  # fmt: skip
+                _LOGGER.error("Not recording: %s", exc.code)
             except OSError as exc:
+                self.problem = UNREADABLE_PROBLEM
                 _LOGGER.error("The history could not be read (%s); not recording",
                               type(exc).__name__)  # fmt: skip
             self._state = "history_not_writable"
+            await self._write_status()
             await asyncio.sleep(self._timings.history_retry)
 
     def _recover(self) -> None:
         lines, bad = self._writer.read_all()
         if bad:
             _LOGGER.info("Skipped %d history lines that could not be read", bad)
-        starts = [line for line in lines if line.type in ("window_started", "window_ended")]
-        if not starts or starts[-1].type != "window_started":
+        windows = windows_of(lines)
+        if not windows or windows[-1].end is not None:
             return
-        start = starts[-1].at
+        window = windows[-1]
         status = read_status(self._settings.monitoring_status_path)
-        end = None
-        if status_time(status, "window_started") == start:
-            end = status_time(status, "confirmed_until")
-        if end is None:
-            changes = [line.at for line in lines if line.type == "change" and line.at >= start]
-            end = max(changes, default=start)
-        self._writer.append([_end_line(max(end, start), start, "stopped_unexpectedly")])
+        end = open_window_end(window, lines, status)
+        self._writer.append([_end_line(end, window.start, "stopped_unexpectedly")])
         _LOGGER.info("Monitoring window ended (stopped_unexpectedly) at the last confirmed time")
 
     async def _prune_every_hour(self) -> None:
         while True:
             await asyncio.sleep(self._timings.prune)
             try:
-                await asyncio.to_thread(self._writer.prune, self._clock())
+                await self._file(self._writer.prune, self._clock())
             except Exception as exc:
                 _LOGGER.warning("The history could not be pruned (%s)", type(exc).__name__)
 
+    async def _heartbeat(self) -> None:
+        """Rewrite the status file now and then, whatever the recorder is doing, so that
+        another process can tell a recorder that has stopped from one that waits."""
+        while True:
+            await asyncio.sleep(self._timings.status)
+            await self._write_status()
+
+    def _delay(self, step: int) -> float:
+        """The backoff for this step, and never before the brand allows another sign-in
+        after a failed one."""
+        delay = BACKOFF[min(step, len(BACKOFF) - 1)]
+        retry_at = self._brand.sign_in_retry_at()
+        if retry_at is not None:
+            delay = max(delay, (retry_at - self._clock()).total_seconds())
+        return delay
+
     async def _connect_forever(self) -> None:
         step = 0
-        last_attempt: datetime | None = None
-        last_planned: datetime | None = None
+        last_attempt: float | None = None
+        last_planned: float | None = None
         while True:
             if last_attempt is not None:
-                since = self._clock() - last_attempt
+                since = self._monotonic() - last_attempt
                 if since < FLOOR:
-                    await self._sleep((FLOOR - since).total_seconds())
-            last_attempt = self._clock()
-            self._set_state("connecting")
+                    await self._sleep(FLOOR - since)
+            if not await self._history_ready():
+                delay = self._delay(step)
+                step += 1
+                _LOGGER.info("The history cannot be written; trying again in %s",
+                             _seconds(delay))  # fmt: skip
+                await self._wait(delay, "history_not_writable")
+                continue
+            last_attempt = self._monotonic()
+            await self._set_state("connecting")
             try:
                 ended = await self._attempt()
             except Exception as exc:
@@ -332,7 +416,7 @@ class Recorder:
                     _LOGGER.error("The live connection failed unexpectedly (%s)",
                                   type(exc).__name__)  # fmt: skip
                 failure = exc if isinstance(exc, _Failed) else _Failed("unexpected")
-                delay = BACKOFF[min(step, len(BACKOFF) - 1)]
+                delay = self._delay(step)
                 step += 1
                 state = "sign_in_stopped" if failure.sign_in_stopped else "waiting_to_reconnect"
                 _LOGGER.info("The live connection could not be made (%s); trying again in %s",
@@ -341,24 +425,46 @@ class Recorder:
                 continue
             if ended.ready_for >= RESET_AFTER:
                 step = 0
-            if ended.reason == "history_not_writable":
-                await self._until_writable()
+            if self._pending_end is not None or ended.reason == "history_not_writable":
+                delay = self._delay(step)
+                step += 1
+                _LOGGER.info("Monitoring window ended (history_not_writable); trying again "
+                             "in %s", _seconds(delay))  # fmt: skip
+                await self._wait(delay, "history_not_writable")
                 continue
-            now = self._clock()
+            now = self._monotonic()
             if ended.reason == "token_renewed" and (
                 last_planned is None or now - last_planned >= PLANNED_EVERY
             ):
                 last_planned = now
                 _LOGGER.info("Monitoring window ended (token_renewed); reconnecting now")
                 continue
-            delay = BACKOFF[min(step, len(BACKOFF) - 1)]
+            delay = self._delay(step)
             step += 1
             _LOGGER.info("Monitoring window ended (%s); reconnecting in %s", ended.reason,
                          _seconds(delay))  # fmt: skip
             await self._wait(delay, "waiting_to_reconnect")
 
+    async def _history_ready(self) -> bool:
+        """Whether the history takes writes, proven by writing: first a window end still
+        owed (so lines stay in order), then a probe beside the file."""
+        try:
+            if self._pending_end is not None:
+                await self._file(self._writer.append, [self._pending_end])
+                self._pending_end = None
+            await self._file(self._writer.prove_writable)
+        except OSError as exc:
+            if self.problem != NOT_WRITABLE_PROBLEM:
+                self._log_not_writable(exc)
+            self.problem = NOT_WRITABLE_PROBLEM
+            return False
+        if self.problem == NOT_WRITABLE_PROBLEM:
+            _LOGGER.info("The history can be written again")
+            self.problem = None
+        return True
+
     async def _wait(self, delay: float, state: str) -> None:
-        self._set_state(state, self._clock() + timedelta(seconds=delay))
+        await self._set_state(state, self._clock() + timedelta(seconds=delay))
         await self._sleep(delay)
 
     async def _read_home(self) -> Home:
@@ -380,7 +486,7 @@ class Recorder:
             raise _Failed("unavailable") from None
         except HomeError as exc:
             raise _Failed(exc.code, exc.code in SIGN_IN_STOPPED) from None
-        ready_at = self._clock()
+        ready_at = self._monotonic()
         reason: EndReason = "server_stopped"
         try:
             baseline = await self._read_home()
@@ -390,16 +496,16 @@ class Recorder:
             try:
                 await self._start_window(baseline)
             except _NotWritable:
-                return _Ended("history_not_writable", self._clock() - ready_at)
+                return _Ended("history_not_writable", self._monotonic() - ready_at)
             reason = await self._monitor(feed)
-            return _Ended(reason, self._clock() - ready_at)
+            return _Ended(reason, self._monotonic() - ready_at)
         except Exception:
             reason = "connection_lost"  # an unexpected failure: the window ends here
             raise
         finally:
             await feed.close()
-            if self._window is not None:  # cancelled: the server is stopping
-                self._end_window(reason)
+            if self._window is not None:  # cancelled, or ended above: write its end
+                await self._end_window(reason)
 
     # --- a window --------------------------------------------------------------------
 
@@ -407,7 +513,7 @@ class Recorder:
         start = self._clock()
         self.time_zone = home.time_zone
         try:
-            lines, _ = await asyncio.to_thread(self._writer.read_all)
+            lines, _ = await self._file(self._writer.read_all)
         except OSError as exc:  # SharedFile included
             self._not_writable(exc)
             raise _NotWritable from None
@@ -450,24 +556,23 @@ class Recorder:
                         }
                     )
         try:
-            self._writer.append(items)
+            await self._file(self._writer.append, items)
         except OSError as exc:
             self._not_writable(exc)
             raise _NotWritable from None
         self._window = window
+        self.problem = None
         _LOGGER.info("Monitoring window started")
-        self._write_status()
+        await self._write_status()
 
     async def _monitor(self, feed: LiveFeed) -> EndReason:
         loop = asyncio.get_running_loop()
-        next_status = loop.time() + self._timings.status
         next_refresh = loop.time() + self._timings.refresh
         messages = aiter(feed)
         while True:
-            wait = max(0.0, min(next_status, next_refresh) - loop.time())
             item = None
             try:
-                async with asyncio.timeout(wait):
+                async with asyncio.timeout(max(0.0, next_refresh - loop.time())):
                     item = await anext(messages)
             except TimeoutError:
                 pass
@@ -475,28 +580,24 @@ class Recorder:
                 return ended.reason
             try:
                 if item is not None:
-                    self._take(item)
-                now = loop.time()
-                if now >= next_status:
-                    next_status = now + self._timings.status
-                    self._write_status()
-                if now >= next_refresh:
-                    next_refresh = now + self._timings.refresh
+                    await self._take(item)
+                if loop.time() >= next_refresh:
+                    next_refresh = loop.time() + self._timings.refresh
                     reason = await self._refresh(feed)
                     if reason is not None:
                         return reason
             except _NotWritable:
                 return "history_not_writable"
 
-    def _take(self, item: Alive | Observation) -> None:
+    async def _take(self, item: Alive | Observation) -> None:
         window = self._window
         if window is None:
             return
         window.last_alive = max(window.last_alive, item.at)
         if isinstance(item, Observation):
-            self._observe(window, item)
+            await self._observe(window, item)
 
-    def _observe(self, window: _Window, seen: Observation) -> None:
+    async def _observe(self, window: _Window, seen: Observation) -> None:
         tracked = window.tracked.get(seen.key)
         if tracked is None:
             return  # removed from the home since; its messages are ignored
@@ -515,70 +616,64 @@ class Recorder:
             for change in _derive(tracked, seen)
         ]
         tracked.last_message = seen.at
-        self._append(items)
+        await self._append(items)
 
-    def _append(self, items: list[dict[str, Any]]) -> None:
+    async def _append(self, items: list[dict[str, Any]]) -> None:
         if not items:
             return
         try:
-            self._writer.append(items)
+            await self._file(self._writer.append, items)
         except OSError as exc:
             self._not_writable(exc)
             raise _NotWritable from None
         if self._window is not None:
             self._window.last_written = self._clock()
 
-    def _not_writable(self, exc: OSError) -> None:
-        window = self._window
+    def _log_not_writable(self, exc: OSError) -> None:
         if isinstance(exc, SharedFile):
-            _LOGGER.error("History file %s is readable by others; recording stopped",
+            _LOGGER.error("History file %s is readable by others; not recording",
                           self._writer.path.name)  # fmt: skip
         else:
-            _LOGGER.error("The history could not be written (%s); recording stopped",
-                          type(exc).__name__)  # fmt: skip
+            _LOGGER.error("The history could not be written (%s, errno %s); not recording",
+                          type(exc).__name__, exc.errno)  # fmt: skip
+
+    def _not_writable(self, exc: OSError) -> None:
+        """The history stopped taking writes: end the window, in memory, at the last
+        moment it took one (written out before anything else, once it can be)."""
+        self._log_not_writable(exc)
+        self.problem = NOT_WRITABLE_PROBLEM
+        window, self._window = self._window, None
         if window is not None:
             end = min(window.end, window.last_written)
             self._pending_end = _end_line(max(end, window.start), window.start,
                                           "history_not_writable")  # fmt: skip
-            self._window = None
-        self._set_state("history_not_writable")
+        self._state = "history_not_writable"
 
-    async def _until_writable(self) -> None:
-        while True:
-            try:
-                if self._pending_end is not None:
-                    self._writer.append([self._pending_end])
-                    self._pending_end = None
-                    _LOGGER.info("The history can be written again")
-                    return
-                if self._writer.writable():
-                    return
-            except OSError:
-                pass
-            self._set_state("history_not_writable")
-            await asyncio.sleep(self._timings.history_retry)
-
-    def _end_window(self, reason: EndReason) -> None:
-        window, self._window = self._window, None
+    async def _end_window(self, reason: EndReason) -> None:
+        window = self._window
         if window is None:
             return
         try:
-            self._writer.append([_end_line(window.end, window.start, reason)])
+            await self._file(self._writer.append, [_end_line(window.end, window.start, reason)])
         except OSError as exc:
-            self._window = window
             self._not_writable(exc)
+            await self._write_status()
             return
+        self._window = None
         _LOGGER.info("Monitoring window ended (%s)", reason)
-        self._write_status(confirmed=window.end, started=window.start)
+        await self._write_status(confirmed=window.end, started=window.start)
 
     async def _refresh(self, feed: LiveFeed) -> EndReason | None:
         """Read the home again: follow new, removed and renamed devices, then compare
-        the tracked state with the read."""
+        the tracked state of quiet devices with the read."""
         window = self._window
         if window is None:
             return None
+        retry_at = self._brand.sign_in_retry_at()
+        if retry_at is not None and retry_at > self._clock():
+            return None  # it could sign in, and a sign-in failed lately: next hour
         for item in feed.pending():
-            self._take(item)
+            await self._take(item)
         try:
             home = await self._read_home()
         except _Failed as failure:
@@ -586,7 +681,7 @@ class Recorder:
                             failure.why)  # fmt: skip
             return None
         for item in feed.pending():
-            self._take(item)
+            await self._take(item)
         devices = {d.key: d for d in home.devices}
         now = self._clock()
         found: list[dict[str, Any]] = []
@@ -596,8 +691,13 @@ class Recorder:
                 del window.tracked[key]
                 continue
             quiet = tracked.last_message is None or now - tracked.last_message >= QUIET
+            if not quiet:
+                # The cloud's record can lag behind a message: keep the state the
+                # messages showed, and take only the name, room, kind and control.
+                tracked.rename(device)
+                continue
             fresh = _Tracked.of(device)
-            if quiet and tracked.on is not None:
+            if tracked.on is not None:
                 since = tracked.last_message or window.start
                 for change in _gap_changes(tracked.record(occupancy=False) or {}, fresh):
                     found.append(
@@ -611,14 +711,12 @@ class Recorder:
                             "between": {"from": utc_text(since), "to": utc_text(now)},
                         }
                     )
-            occupied = tracked.occupied
-            tracked.adopt(device)
-            tracked.occupied = occupied
+            tracked.adopt(device)  # occupancy is not taken from reads
         for key, device in devices.items():
             if key not in window.tracked:
                 window.tracked[key] = _Tracked.of(device)
         self.time_zone = home.time_zone
-        self._append(found)
+        await self._append(found)
         try:
             await feed.subscribe(home.devices)
         except LiveFeedEnded as ended:
@@ -631,11 +729,11 @@ class Recorder:
 
     # --- the status file -------------------------------------------------------------
 
-    def _set_state(self, state: str, next_attempt: datetime | None = None) -> None:
+    async def _set_state(self, state: str, next_attempt: datetime | None = None) -> None:
         self._state, self._next_attempt = state, next_attempt
-        self._write_status()
+        await self._write_status()
 
-    def _write_status(
+    async def _write_status(
         self, *, confirmed: datetime | None = None, started: datetime | None = None
     ) -> None:
         window = self._window
@@ -645,7 +743,11 @@ class Recorder:
             "confirmed_until": utc_text(window.end) if window else None,
             "updated": utc_text(self._clock()),
         }
-        if window is None and started is not None and confirmed is not None:
+        pending = self._pending_end
+        if window is None and pending is not None:
+            # Never more than the history holds: a crash now must not overstate it.
+            status["window_started"], status["confirmed_until"] = pending["started"], pending["t"]
+        elif window is None and started is not None and confirmed is not None:
             status["window_started"], status["confirmed_until"] = (
                 utc_text(started),
                 utc_text(confirmed),
@@ -654,10 +756,12 @@ class Recorder:
             status["next_attempt"] = utc_text(self._next_attempt)
         if self.devices_not_monitored:
             status["devices_not_monitored"] = self.devices_not_monitored
+        if self.problem is not None:
+            status["problem"] = self.problem
         try:
-            write_status(self._settings.monitoring_status_path, status)
+            await self._file(write_status, self._settings.monitoring_status_path, status)
             self._status_failed = False
-        except OSError as exc:
+        except Exception as exc:
             if not self._status_failed:
                 _LOGGER.warning("The monitoring status could not be written (%s)",
                                 type(exc).__name__)  # fmt: skip
@@ -684,34 +788,32 @@ def _derive(tracked: _Tracked, seen: Observation) -> list[dict[str, Any]]:
     """The changes one message shows against the tracked record, which it updates."""
     changes: list[dict[str, Any]] = []
     previous = tracked.record()
-    level_shown = (tracked.control == "dimmer" and seen.brightness is not None) or (
-        tracked.control == "fan_speeds" and seen.speed is not None
-    )
-    level_differs = (tracked.control == "dimmer" and seen.brightness != tracked.brightness) or (
-        tracked.control == "fan_speeds"
-        and (seen.speed, seen.speed_exact) != (tracked.speed, tracked.speed_exact)
+    dimmer, fan = tracked.control == "dimmer", tracked.control == "fan_speeds"
+    shown = (dimmer and seen.brightness is not None) or (fan and seen.speed is not None)
+    differs = (dimmer and seen.brightness != tracked.brightness) or (
+        fan and (seen.speed, seen.speed_exact) != (tracked.speed, tracked.speed_exact)
     )
 
-    def take_level() -> None:
-        if tracked.control == "dimmer" and seen.brightness is not None:
+    def take_brightness_or_speed() -> None:
+        if dimmer and seen.brightness is not None:
             tracked.brightness = seen.brightness
-        elif tracked.control == "fan_speeds" and seen.speed is not None:
+        elif fan and seen.speed is not None:
             tracked.speed, tracked.speed_exact = seen.speed, seen.speed_exact
 
     if seen.on is not None and seen.on != tracked.on:
         tracked.on = seen.on
-        take_level()
+        take_brightness_or_speed()
         change: dict[str, Any] = {"change": "on" if seen.on else "off"}
         if seen.on:
-            change.update(tracked.level())
+            change.update(tracked.brightness_or_speed())
         changes.append({**change, "previous": previous})
-    elif level_shown and level_differs:
+    elif shown and differs:
         if seen.on is not None:
             tracked.on = seen.on
-        take_level()
+        take_brightness_or_speed()
         if tracked.on is True:
-            name = "brightness" if tracked.control == "dimmer" else "speed"
-            changes.append({"change": name, **tracked.level(), "previous": previous})
+            name = "brightness" if dimmer else "speed"
+            changes.append({"change": name, **tracked.brightness_or_speed(), "previous": previous})
     if seen.occupied is not None and seen.occupied != tracked.occupied:
         before = tracked.record() if tracked.occupied is not None else None
         tracked.occupied = seen.occupied
@@ -721,23 +823,24 @@ def _derive(tracked: _Tracked, seen: Observation) -> list[dict[str, Any]]:
 
 def _gap_changes(before: dict[str, Any], now: _Tracked) -> list[dict[str, Any]]:
     """The change a read shows against an earlier record: on or off (carrying the
-    level), or a new brightness or speed while on. Occupancy is not compared."""
+    brightness or speed), or a new brightness or speed while on. Occupancy is not
+    compared."""
     if not before or not isinstance(before.get("on"), bool) or now.on is None:
         return []
     previous = {k: v for k, v in before.items() if k != "occupied"}
     if before["on"] != now.on:
         change: dict[str, Any] = {"change": "on" if now.on else "off"}
         if now.on:
-            change.update(now.level())
+            change.update(now.brightness_or_speed())
         return [{**change, "previous": previous}]
     if not now.on:
         return []
     if now.control == "dimmer" and now.brightness is not None:
         if before.get("brightness") != now.brightness:
-            return [{"change": "brightness", **now.level(), "previous": previous}]
+            return [{"change": "brightness", **now.brightness_or_speed(), "previous": previous}]
     if now.control == "fan_speeds" and now.speed is not None:
         if (before.get("speed"), before.get("speed_exact", True)) != (now.speed, now.speed_exact):
-            return [{"change": "speed", **now.level(), "previous": previous}]
+            return [{"change": "speed", **now.brightness_or_speed(), "previous": previous}]
     return []
 
 
@@ -769,15 +872,19 @@ def _last_known(lines: Sequence[Line]) -> tuple[dict[str, dict[str, Any]], datet
     return known, last.end or last.start
 
 
-# --- running the recorder on its own ----------------------------------------------------
+# --- stopping ---------------------------------------------------------------------------
 
 
-async def stop_recorder(task: asyncio.Task[None], limit: float) -> None:
+async def stop_recorder(task: asyncio.Task[None], limit: float) -> bool:
     """Cancel the recorder and wait for it to close the connection, end the window and
-    release the lock, at most *limit* seconds."""
+    release the lock, at most *limit* seconds. False when it had already died of an
+    unexpected error (logged here)."""
+    died = task.done() and not task.cancelled() and task.exception() is not None
     task.cancel()
     done, _ = await asyncio.wait({task}, timeout=limit)
     if not done:
         _LOGGER.error("The recorder did not stop in time")
     elif not task.cancelled() and task.exception() is not None:
         _LOGGER.error("The recorder failed (%s)", type(task.exception()).__name__)
+        died = True
+    return not died

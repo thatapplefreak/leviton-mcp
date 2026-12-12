@@ -4,6 +4,7 @@ waits, refused sign-ins, renewed tokens, cancellation and shutdown."""
 import asyncio
 import dataclasses
 import json
+import logging
 import time
 
 from fastmcp import Client
@@ -69,7 +70,9 @@ async def test_a_sign_in_stopped_for_the_password_backs_off_without_requests(
         status = json.loads(settings.monitoring_status_path.read_text())
     assert [s.method for s in cloud.sent] == ["POST"]  # the one login, then nothing
     assert live.attempts == 0
-    assert sleep.delays == BACKOFF[:4]
+    # After a failed sign-in the recorder waits at least 15 minutes before it could cause
+    # another, whatever the backoff step.
+    assert sleep.delays == [900.0] * 4
     assert status["state"] == "sign_in_stopped"
     assert "next_attempt" in status
 
@@ -104,7 +107,7 @@ async def test_a_socket_that_never_opens_hits_the_open_limit(live, sleep, make_r
 
 
 async def test_a_renewed_token_reconnects_at_once_at_most_once_in_ten_minutes(
-    live, cloud, settings, clock, sleep, make_recording_server
+    live, cloud, settings, clock, sleep, make_recording_server, caplog
 ):
     timings = dataclasses.replace(LIVE_FAST, token_check=0.02)
     # The cached token is due 60 days less an hour after 2026-03-09T15:00Z, so on
@@ -114,19 +117,25 @@ async def test_a_renewed_token_reconnects_at_once_at_most_once_in_ten_minutes(
         (200, fresh),
         (200, login_response("tok-" + "0a1b2c3d" * 7, created="2026-05-08T15:06:00.000Z")),
     ]
+    caplog.set_level(logging.INFO, logger="leviton_mcp.recorder")
     async with Client(make_recording_server(timings=timings)):
         await eventually(lambda: lines_of(settings, "window_started"))
         clock.now = clock.now.replace(month=5, day=8, hour=15, minute=0)  # past the cached token
         await eventually(lambda: len(lines_of(settings, "window_started")) == 2)
-        assert sleep.delays == []  # planned: at once
+        # Planned: no backoff. The wall clock jumped, but no time passed on the monotonic
+        # clock since the last attempt, so the 5-second floor holds it back.
+        assert sleep.delays == [5.0]
         assert live.sockets[1].received[0] == {"token": fresh}
         clock.advance(minutes=6)  # past the fresh token: a second renewal within 10 minutes
-        await eventually(lambda: sleep.delays)
+        await eventually(lambda: len(sleep.delays) == 2)
     assert [line["reason"] for line in lines_of(settings, "window_ended")][:2] == [
         "token_renewed",
         "token_renewed",
     ]
-    assert sleep.delays[0] == 5.0  # the second one backs off
+    lines = [r.getMessage() for r in caplog.records if r.name == "leviton_mcp.recorder"]
+    assert lines.count("Monitoring window ended (token_renewed); reconnecting now") == 1
+    # The second one backs off.
+    assert "Monitoring window ended (token_renewed); reconnecting in 5 s" in lines
     assert len(cloud.logins()) == 2
 
 

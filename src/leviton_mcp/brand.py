@@ -278,6 +278,11 @@ class Brand(Protocol):
         """
         ...
 
+    def sign_in_retry_at(self) -> datetime | None:
+        """After a failed sign-in, the time before which the recorder must not cause
+        another (it may sign in on any read); None when none failed lately."""
+        ...
+
     async def open_live_feed(self, devices: Sequence[Device]) -> LiveFeed:
         """Open the live connection, sign in and subscribe to *devices*. Only the
         recording process calls this. Raises ``LiveFeedRefused`` or

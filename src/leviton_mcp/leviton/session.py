@@ -50,6 +50,8 @@ SECRET_KEYS = (ENV_EMAIL, ENV_PASSWORD)
 EXPIRY_MARGIN = timedelta(hours=1)
 RATE_LIMIT_PAUSE = timedelta(minutes=15)
 RETRY_PAUSE = 1.0  # seconds before a read answered with a passing server error is sent again
+# After any failed sign-in, the recorder causes no other for this long (tool calls may).
+SIGN_IN_RETRY = timedelta(minutes=15)
 PASSING_FAILURES = frozenset({502, 503, 504})
 
 _NOT_RETRIED = "Sign-in is not retried until the server restarts."
@@ -155,6 +157,7 @@ class MyLevitonSession:
         self._blocked: HomeError | None = None
         self._blocked_until: datetime | None = None  # None with _blocked: until restart
         self._token_rejected = False  # the pause is for a fresh token that was rejected
+        self._sign_in_failed_at: datetime | None = None
 
     async def user_id(self) -> str:
         return (await self._current()).user_id
@@ -207,6 +210,13 @@ class MyLevitonSession:
             and self._blocked_until is not None
             and self._clock() < self._blocked_until
         )
+
+    def sign_in_retry_at(self) -> datetime | None:
+        """Fifteen minutes after the last sign-in attempt, when it failed (whatever the
+        reason); None after a success or before any attempt. The recorder waits for it."""
+        if self._sign_in_failed_at is None:
+            return None
+        return self._sign_in_failed_at + SIGN_IN_RETRY
 
     async def live_sign_in(self) -> tuple[str, Mapping[str, Any]]:
         """The current token and the whole login response it came with: the live
@@ -302,6 +312,15 @@ class MyLevitonSession:
         return token
 
     async def _sign_in(self) -> _Token:
+        try:
+            token = await self._sign_in_once()
+        except BaseException:
+            self._sign_in_failed_at = self._clock()
+            raise
+        self._sign_in_failed_at = None
+        return token
+
+    async def _sign_in_once(self) -> _Token:
         if self._blocked is not None:
             if self._blocked_until is None or self._clock() < self._blocked_until:
                 raise self._blocked

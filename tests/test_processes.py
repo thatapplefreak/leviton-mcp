@@ -71,6 +71,7 @@ def test_main_runs_the_recorder_in_record_mode_without_building_a_server(monkeyp
 
     async def fake_run(brand, settings, **kwargs):
         ran.append(settings.state_dir)
+        return True
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "c"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "s"))
@@ -131,6 +132,10 @@ async def test_a_stdio_history_reads_the_recorders_files(
     async with Client(make_recording_server()):
         await eventually(lambda: lines_of(settings, "window_started"))
         clock.advance(minutes=10)
+        # The recorder rewrites its status now and then; another process trusts it only
+        # while it is fresh.
+        await eventually(lambda: json.loads(settings.monitoring_status_path.read_text())
+                         ["updated"] == "2026-03-10T21:30:00.000Z")  # fmt: skip
         await eventually(lambda: json.loads(settings.monitoring_status_path.read_text())
                          ["state"] == "monitoring")  # fmt: skip
         async with Client(stdio_server) as client:
@@ -243,7 +248,12 @@ async def test_the_record_mode_records_and_stops_cleanly_on_sigterm(
 ):
     task = asyncio.create_task(
         run_recorder(
-            make_recorder_brand(), settings, clock=clock, sleep=sleep, timings=RECORD_FAST
+            make_recorder_brand(),
+            settings,
+            clock=clock,
+            sleep=sleep,
+            timings=RECORD_FAST,
+            monotonic=clock.monotonic,
         )  # fmt: skip
     )
     await eventually(lambda: lines_of(settings, "window_started"))
@@ -265,7 +275,12 @@ async def test_the_record_mode_stops_on_sigint_too(
 ):
     task = asyncio.create_task(
         run_recorder(
-            make_recorder_brand(), settings, clock=clock, sleep=sleep, timings=RECORD_FAST
+            make_recorder_brand(),
+            settings,
+            clock=clock,
+            sleep=sleep,
+            timings=RECORD_FAST,
+            monotonic=clock.monotonic,
         )  # fmt: skip
     )
     await eventually(lambda: lines_of(settings, "window_started"))
@@ -279,7 +294,12 @@ async def test_the_lock_works_from_the_record_mode_to_the_http_service_and_back(
 ):
     recorder = asyncio.create_task(
         run_recorder(
-            make_recorder_brand(), settings, clock=clock, sleep=sleep, timings=RECORD_FAST
+            make_recorder_brand(),
+            settings,
+            clock=clock,
+            sleep=sleep,
+            timings=RECORD_FAST,
+            monotonic=clock.monotonic,
         )  # fmt: skip
     )
     await eventually(lambda: lines_of(settings, "window_started"))
@@ -294,7 +314,12 @@ async def test_the_lock_works_from_the_record_mode_to_the_http_service_and_back(
         # Now the HTTP service records; a record mode started now waits.
         second = asyncio.create_task(
             run_recorder(
-                make_recorder_brand(), settings, clock=clock, sleep=sleep, timings=RECORD_FAST
+                make_recorder_brand(),
+                settings,
+                clock=clock,
+                sleep=sleep,
+                timings=RECORD_FAST,
+                monotonic=clock.monotonic,
             )  # fmt: skip
         )
         await asyncio.sleep(0.2)

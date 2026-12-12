@@ -17,6 +17,7 @@ import logging
 import os
 import signal
 import sys
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
@@ -32,7 +33,7 @@ from leviton_mcp.config import Settings
 from leviton_mcp.errors import HomeError, translate
 from leviton_mcp.history_tools import DEFAULT_LIMIT, MAX_LIMIT, HistoryTools
 from leviton_mcp.kind_tool import KindTool
-from leviton_mcp.recorder import Recorder, RecorderTimings, Sleep, stop_recorder
+from leviton_mcp.recorder import Monotonic, Recorder, RecorderTimings, Sleep, stop_recorder
 from leviton_mcp.redact import install_log_scrubbing, scrub
 from leviton_mcp.times import Clock, utc_now
 from leviton_mcp.tools import Reads
@@ -167,6 +168,7 @@ def build_server(
     recording: bool = False,
     sleep: Sleep = asyncio.sleep,
     recorder_timings: RecorderTimings | None = None,
+    monotonic: Monotonic = time.monotonic,
 ) -> FastMCP:
     """Build the server over one brand.
 
@@ -176,10 +178,15 @@ def build_server(
 
     With *recording* (the HTTP service), the server records the history while it runs,
     if no other process holds the recorder lock. Without it (stdio), nothing in the
-    server opens a live connection. *sleep* and *recorder_timings* are for tests.
+    server opens a live connection. *sleep*, *recorder_timings* and *monotonic* are for
+    tests.
     """
     timings = recorder_timings or RecorderTimings()
-    recorder = Recorder(brand, settings, clock, sleep=sleep, timings=timings) if recording else None
+    recorder = (
+        Recorder(brand, settings, clock, sleep=sleep, timings=timings, monotonic=monotonic)
+        if recording
+        else None
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastMCP) -> AsyncIterator[dict[str, Any]]:
@@ -462,7 +469,7 @@ def main(argv: list[str] | None = None) -> None:
     from leviton_mcp.leviton import connect
 
     if transport not in TRANSPORTS:
-        _LOGGER.error("LEVITON_MCP_TRANSPORT must be stdio or http.")
+        _LOGGER.error("LEVITON_MCP_TRANSPORT must be stdio, http or record.")
         raise SystemExit(2)
     try:
         settings = Settings.from_env()
@@ -474,7 +481,8 @@ def main(argv: list[str] | None = None) -> None:
         build_server(connect(settings), settings).run(transport="stdio", show_banner=False)
         return
     if transport == "record":
-        asyncio.run(run_recorder(connect(settings), settings))
+        if not asyncio.run(run_recorder(connect(settings), settings)):
+            raise SystemExit(1)  # the recorder died: not a configuration error, so not 2
         return
 
     from leviton_mcp import http  # imported late: stdio never needs the OAuth stack
@@ -494,16 +502,21 @@ async def run_recorder(
     clock: Clock = utc_now,
     sleep: Sleep = asyncio.sleep,
     timings: RecorderTimings | None = None,
-) -> None:
+    monotonic: Monotonic = time.monotonic,
+) -> bool:
     """Record the history until SIGINT or SIGTERM, serving no tools and opening no
-    listener. Then close the live connection, end the window and release the lock."""
+    listener. Then close the live connection, end the window and release the lock.
+
+    False when the recorder died of an unexpected error (logged): the process should
+    then exit with a failure status, so that its service manager restarts it.
+    """
     timings = timings or RecorderTimings()
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     signals = (signal.SIGINT, signal.SIGTERM)
     for number in signals:
         loop.add_signal_handler(number, stop.set)
-    recorder = Recorder(brand, settings, clock, sleep=sleep, timings=timings)
+    recorder = Recorder(brand, settings, clock, sleep=sleep, timings=timings, monotonic=monotonic)
     task = asyncio.create_task(recorder.run(), name="recorder")
     stopping = asyncio.create_task(stop.wait())
     _LOGGER.info("Recording the history; no tools are served")
@@ -514,10 +527,14 @@ async def run_recorder(
         for number in signals:
             loop.remove_signal_handler(number)
         try:
-            await stop_recorder(task, timings.stop)
+            healthy = await stop_recorder(task, timings.stop)
         finally:
             await brand.close()
+    if not healthy:
+        _LOGGER.error("The recorder stopped after an unexpected error; exiting with status 1")
+        return False
     _LOGGER.info("Recorder stopped")
+    return True
 
 
 if __name__ == "__main__":

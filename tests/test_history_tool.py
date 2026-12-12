@@ -301,10 +301,14 @@ async def test_unreadable_lines_are_skipped_and_counted(settings, client):
         {"t": t(NOW - HOUR / 3), "type": "change", "device": LAMP},  # incomplete
         {"t": "yesterday", "type": "window_started"},
         {"t": t(NOW - HOUR / 4), "type": "mystery"},
-        raw='[1, 2]\n{"t": "2026-03-10T21:00:00.000Z", "type": "chan',  # a torn last line
+        # A line torn by a crash, ended by the next write; then one being written now.
+        raw='[1, 2]\n{"t": "2026-03-10T20:00:00.000Z", "type": "chan\n'
+        '{"t": "2026-03-10T21:00:00.000Z", "type": "chan',
     )
     result = await data(client, "history")
     assert result["count"] == 1
+    # The line still being written (no newline yet) is not counted: another process may be
+    # in the middle of writing it.
     assert result["unreadable_lines"] == 5
 
 

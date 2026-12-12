@@ -4,7 +4,7 @@
   line, all with ``t`` (UTC, milliseconds, ``Z``) and ``type``:
 
   - ``change``: one change (``device`` with key, name, room and the brand's kind,
-    ``change``, levels, ``previous``, ``source``, ``via``, ``found``, ``between``);
+    ``change``, brightness or speed, ``previous``, ``source``, ``via``, ``found``, ``between``);
   - ``window_started``: a monitoring window began, with the home's time zone and the
     baseline (each device's key, name, room, kind, control and on/off, brightness and
     speed; never occupancy);
@@ -28,7 +28,6 @@ import fcntl
 import json
 import logging
 import os
-import threading
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -146,9 +145,14 @@ def _valid(item: Any) -> datetime | None:
 
 
 def parse_lines(text: str) -> tuple[list[Line], int]:
-    """Every readable line in time order (stable), and how many could not be read."""
+    """Every readable line in time order (stable), and how many could not be read.
+
+    A final line without its newline is ignored, not counted: another process may be
+    reading while the recorder writes it (each line is written whole, in one call).
+    """
     lines, bad = [], 0
-    for raw in text.splitlines():
+    complete = text if text.endswith("\n") else text[: text.rfind("\n") + 1]
+    for raw in complete.splitlines():
         if not raw.strip():
             continue
         try:
@@ -231,6 +235,23 @@ def windows_of(lines: Iterable[Line]) -> list[Window]:
     return found
 
 
+def open_window_end(
+    window: Window, lines: Iterable[Line], status: dict[str, Any] | None
+) -> datetime:
+    """Where a window left open by a process that is no longer recording ends: at the
+    status file's ``confirmed_until`` when the status names this window, else at the
+    window's last change, else at its start. Never later than proven."""
+    end = None
+    if status_time(status, "window_started") == window.start:
+        end = status_time(status, "confirmed_until")
+    if end is None:
+        end = max(
+            (line.at for line in lines if line.type == "change" and line.at >= window.start),
+            default=window.start,
+        )
+    return max(end, window.start)
+
+
 # --- the history file -------------------------------------------------------------------
 
 
@@ -256,13 +277,16 @@ def read_history(path: Path, now: datetime) -> History:
     return History(True, retained(lines, now), bad)
 
 
+PROBE_SIZE = 4096  # bytes written to prove the history's file system takes writes
+
+
 class HistoryWriter:
-    """Appends to and prunes the history file. Used by the recording process only;
-    appends and pruning never interleave."""
+    """Appends to and prunes the history file. Used by the recording process only, and
+    only from its one writer thread, so appends and pruning never interleave and the event
+    loop never waits for either."""
 
     def __init__(self, path: Path) -> None:
         self._path = path
-        self._lock = threading.Lock()
 
     @property
     def path(self) -> Path:
@@ -277,59 +301,77 @@ class HistoryWriter:
         if _shared(mode):
             raise SharedFile(HISTORY_FILE, self._path)
 
-    def append(self, items: Iterable[dict[str, Any]]) -> None:
-        """Append lines. Raises ``OSError`` (``SharedFile`` included) when they cannot
-        be written."""
-        text = "".join(dump(item) for item in items)
-        with self._lock:
-            ensure_private_dir(self._path.parent)
-            descriptor = os.open(self._path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-            try:
-                if _shared(os.fstat(descriptor).st_mode):
-                    raise SharedFile(HISTORY_FILE, self._path)
-                data = text.encode("utf-8")
-                while data:
-                    written = os.write(descriptor, data)
-                    data = data[written:]
-            finally:
-                os.close(descriptor)
-
-    def writable(self) -> bool:
-        """Whether a line could be appended now, without writing one."""
+    def append(self, items: Iterable[dict[str, Any]], *, blank: bool = False) -> None:
+        """Append lines, each whole in one write (with *blank*, one empty line). Raises
+        ``OSError`` (``SharedFile`` included) when they cannot be written."""
+        ensure_private_dir(self._path.parent)
+        descriptor = os.open(self._path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            with self._lock:
-                ensure_private_dir(self._path.parent)
-                descriptor = os.open(self._path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-                try:
-                    return not _shared(os.fstat(descriptor).st_mode)
-                finally:
-                    os.close(descriptor)
-        except OSError:
-            return False
+            if _shared(os.fstat(descriptor).st_mode):
+                raise SharedFile(HISTORY_FILE, self._path)
+            size = os.fstat(descriptor).st_size
+            if size and os.pread(descriptor, 1, size - 1) != b"\n":
+                # A line torn by a crash: end it, so it stays one unreadable line rather
+                # than spoiling the next.
+                os.write(descriptor, b"\n")
+            for item in items:
+                _write_whole(descriptor, dump(item).encode("utf-8"))
+            if blank:
+                _write_whole(descriptor, b"\n")
+        finally:
+            os.close(descriptor)
+
+    def prove_writable(self) -> None:
+        """Prove that a line could be appended now, by really writing: the history file
+        must be private and take an empty line (which every reader skips, so the history
+        cannot be spoiled by it), and a probe file beside it must take ``PROBE_SIZE``
+        bytes and an fsync (a full disk or an exceeded quota fails here). Raises
+        ``OSError`` (``SharedFile`` included)."""
+        self.append([], blank=True)
+        probe = self._path.with_name(".history-probe")
+        descriptor = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            _write_whole(descriptor, b"\0" * PROBE_SIZE)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+            probe.unlink(missing_ok=True)
+
+    def _text(self) -> str:
+        self.check_private()
+        try:
+            return self._path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            return ""
 
     def read_all(self) -> tuple[list[Line], int]:
         """Every readable line (not cut to retention), and the unreadable count."""
-        self.check_private()
-        try:
-            text = self._path.read_text(encoding="utf-8", errors="replace")
-        except FileNotFoundError:
-            return [], 0
-        return parse_lines(text)
+        return parse_lines(self._text())
 
     def prune(self, now: datetime) -> None:
-        """Rewrite the file keeping only what retention allows; unreadable lines go too."""
-        with self._lock:
-            lines, bad = self.read_all()
-            kept = retained(lines, now)
-            if len(kept) == len(lines) and not bad:
-                return
-            removed = sum(1 for line in lines if line.type == "change") - sum(
-                1 for line in kept if line.type == "change"
-            )
-            write_private_file(self._path, "".join(dump(line.item) for line in kept))
+        """Rewrite the file keeping only what retention allows; unreadable lines, empty
+        lines and a line left unfinished by a crash go too. Only the writer thread calls
+        this, so no line is being written meanwhile."""
+        text = self._text()
+        lines, bad = parse_lines(text)
+        kept = retained(lines, now)
+        tidy = text.endswith("\n") and "\n\n" not in text and not text.startswith("\n")
+        if len(kept) == len(lines) and not bad and (tidy or not text):
+            return
+        removed = sum(1 for line in lines if line.type == "change") - sum(
+            1 for line in kept if line.type == "change"
+        )
+        write_private_file(self._path, "".join(dump(line.item) for line in kept))
         _LOGGER.info("History pruned: %d changes removed", removed)
         if bad:
             _LOGGER.info("History pruned: %d lines that could not be read removed", bad)
+
+
+def _write_whole(descriptor: int, data: bytes) -> None:
+    """One write call; a regular file takes it whole, but finish a short write anyway."""
+    while data:
+        written = os.write(descriptor, data)
+        data = data[written:]
 
 
 # --- the status file --------------------------------------------------------------------

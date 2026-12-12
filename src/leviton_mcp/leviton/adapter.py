@@ -377,6 +377,9 @@ class MyLeviton:
             names.append(NO_ROOM)
         return Home(rooms=tuple(names), devices=devices, time_zone=home.time_zone)
 
+    def sign_in_retry_at(self) -> datetime | None:
+        return self._session.sign_in_retry_at()
+
     async def open_live_feed(self, devices: Sequence[Device]) -> LiveFeed:
         return await open_feed(
             self._opener,
@@ -578,10 +581,16 @@ class MyLeviton:
             return _Unsent("not_sendable")
         first_request()
         if self._journal is not None:  # never raises: a command goes on regardless
+            # Off the event loop: the journal's lock may be held for a moment by another
+            # process.
             if "power" in body:
-                self._journal.append(switch_id, power=body["power"] == "ON")
+                await asyncio.to_thread(
+                    self._journal.append, switch_id, power=body["power"] == "ON"
+                )
             else:
-                self._journal.append(switch_id, brightness=body["brightness"])
+                await asyncio.to_thread(
+                    self._journal.append, switch_id, brightness=body["brightness"]
+                )
         try:
             async with asyncio.timeout(limit):
                 reply = await self._session.send_command(switch_id, body, token, limit)
