@@ -15,7 +15,7 @@ sibling `subaru-mcp`.
   circuits. All Leviton code sits behind one internal interface.
 - **Only confirmed requests.** The server can send only the requests that were
   checked against the real service: one login POST, a fixed list of GETs, and one
-  write, a PATCH of one switch with exactly one of three bodies.
+  request for commands, a PATCH of one device with exactly one of three bodies.
 - **Never open to the internet without sign-in.** Over HTTP, one GitHub account
   is allowed and nothing else.
 
@@ -168,12 +168,11 @@ error lists the real names and nothing is substituted.
 
 | Tool | |
 |---|---|
-| `list_devices` | Every device with its room, kind, kind source, online flag and state: on/off, brightness (dimmers that are on), speed (fans that are on). Optional `room` and `kind` filters. Also returns the room names and any kind override that matches no device. |
+| `list_devices` | Every device with its room, kind, kind source, online flag and state: on/off, brightness (dimmable lights that are on), speed (fans that are on). Optional `room` and `kind` filters. Also returns the room names and any kind override that matches no device. |
 | `what_is_on` | Only the devices that are on, in the home or one `room`, and how many devices are offline. |
 | `list_panels` | The panels and their circuits by position, and which circuits are metered. |
 | `usage` | kWh and cost for the whole home, one `panel` or one metered `circuit`, in a `view`: `day` (today by hour, up to now), `7_days`, `30_days` (the days before today), `12_months` (up to 12 months by month, ending with this month; whether that is the calendar year or the 12 months ending this month is not confirmed yet). Cost uses the rate saved in the My Leviton app; without one there are no cost figures. The result says what it covers at the top level: `covers` (`whole_home`, `panel` or `circuit`), and `panel` and `circuit` names when they apply. |
 | `current_draw` | Watts now for the whole home (from the measurement where the supply enters the main panel) and each metered circuit, highest first; or one panel or circuit. Only as recent as each panel's last reported change. A two-pole circuit also shows each leg, and its total is marked unconfirmed. A circuit with no reported draw has no figure. |
-
 | `turn_on`, `turn_off` | Turn a target on or off. A fan comes on at its last speed. Turning on an open-flame appliance returns a flame warning. |
 | `set_brightness` | Set a `brightness` from 1 to 100 on a dimmable light or the lights of a target. A value outside a light's own range is set to the nearest allowed value, and the result says what was set. A light that is off is turned on. Lights that cannot dim are skipped (refused when named). |
 | `set_speed` | Set a fan, or the fans of a target, to `low`, `medium`, `high` or `max`. A fan that is off is turned on at that speed. |
@@ -206,11 +205,11 @@ Nothing is ever resent. Each device in the result has one outcome:
 | Outcome | |
 |---|---|
 | `confirmed` | The cloud accepted every request, and the device's own message arrived. |
-| `unconfirmed` | Sent, but the device did not confirm: `no_device_message`, `no_live_connection`, `no_answer_from_cloud` or `device_reported_different_state`. In testing the device's message was missing for about a third of commands that did work. |
+| `unconfirmed` | Sent, but the device did not confirm. `no_device_message`: its message did not arrive within 5 seconds. `no_live_connection`: the live connection could not be opened. `live_connection_lost`: it closed during the command, before this device's wait ended. `no_answer_from_cloud`: the request timed out or the connection to the cloud failed, so whether it was applied is unknown. `device_reported_different_state`: the device's message contradicted the command. In testing the device's message was missing for about a third of commands that did work. |
 | `refused_offline` | The cloud shows the device offline; nothing was sent. |
 | `skipped` | The command does not apply to this device in a kind target (`cannot_dim`, `no_speeds`); nothing was sent. |
-| `failed` | The cloud refused a request (`cloud_refused` with the HTTP status, `rate_limited`, `sign_in_rejected`, or `turned_on_refused` when a brightness or speed was stored but turning on was refused). |
-| `not_sent` | An earlier device hit a rate limit, a rejected sign-in or no answer, so the rest were left alone. |
+| `failed` | The cloud refused a request (`cloud_refused` with the HTTP status, `rate_limited`, `sign_in_rejected`, or `turned_on_refused` when a brightness or speed was stored but turning on was refused), or a brightness or speed was stored but the request to turn the device on could not be sent (`turn_on_not_sent`). |
+| `not_sent` | Nothing was sent to this device: an earlier device hit a rate limit, a rejected sign-in or no answer, so the rest were left alone; or the server could not sign in to send its request (`sign_in_failed`). |
 
 Turning on an open-flame appliance adds `flame_warning` to the result, whatever the
 outcome, for the assistant to pass on. It never blocks the command, and turning one
@@ -273,13 +272,13 @@ its formatting is not kept.
 ## Safety properties
 
 - The HTTP client refuses any request that is not on its confirmed list before it
-  reaches the network. Its one write is a PATCH of one switch (`/IotSwitches/<number>`,
-  no query) with exactly one of `{"power": "ON"}`, `{"power": "OFF"}` or
+  reaches the network. Its one request that changes anything is a PATCH of one
+  device (`/IotSwitches/<number>`, no query) with exactly one of `{"power": "ON"}`, `{"power": "OFF"}` or
   `{"brightness": n}` with n a whole number from 1 to 100. Nothing can reach a panel,
   breaker or circuit, and panels are never put into live mode. No PUT, no DELETE.
 - The live connection (the websocket that carries each device's own message) is
   opened only while a command runs and closed when it ends. It may send only the
-  sign-in and subscriptions to switches; anything else is refused before it is sent.
+  sign-in and subscriptions to the devices being sent to; anything else is refused before it is sent.
 - Nothing is resent: no request goes twice to a device, and no command is repeated
   by the server. Commands are limited by the cap above.
 - Tool results are built from brand-neutral fields only, and a scrubber drops
@@ -314,30 +313,30 @@ pull request or a test.
 
 ## Live checks (not yet run)
 
-None of these has been run. Each is a write to a real device, so each waits until
-the owner names the device and the time. Suggested: one dimmer, one on/off switch
-and one fan controller, not an open-flame appliance unless the owner chooses to.
-Results go in `research/API.md`, without home data. The full list, with what each
-check decides, is in the step 2 spec (issue #3).
+None of these has been run. Each sends a command to a real device, so each waits
+until the owner names the device and the time. Suggested: one dimmable light, one
+light that only turns on and off, and one fan, not an open-flame appliance unless
+the owner chooses to. Results go in `research/API.md`, without home data. The full
+list, with what each check decides, is in the step 2 spec (issue #3).
 
 1. **The device's own message.** About ten times per command on each device: does a
    message without `client_id` arrive within 5 seconds, and how often? Does the
    cloud's echo always carry `client_id`, and the device's report never?
-2. **A brightness to a dimmer that is off.** Does it come on, stay off with the value
-   stored, or ignore it? Then power on: does it come on at that brightness without a
-   flash at the old one?
-3. **A speed to a fan controller that is off.** The same questions.
-4. **Brightness at the ends of a dimmer's range.** Does it respond sensibly?
-5. **A request matching the current state** (on to a device already on): accepted,
+2. **A brightness to a dimmable light that is off.** Does it come on, stay off with
+   the value stored, or ignore it? Then turning it on: does it come on at that
+   brightness without a flash at the old one?
+3. **A speed to a fan that is off.** The same questions.
+4. **Brightness at the ends of a light's range.** Does it respond sensibly?
+5. **A command matching the current state** (on to a device already on): accepted,
    and does the device send its own message?
 6. **A press of the wall control** while subscribed: can its message be told apart
    from the device's report after a command?
 7. **How current the online flag is** after a device loses power, and after it is back.
 8. **Subscription timing:** without the 1-second pause, is the device's report missed?
 9. **Several commands in quick succession:** any rate limit or refusal?
-10. **The websocket sign-in with a token this server obtained**, and what a rejected
-    token looks like there.
-11. **The PATCH with an invalid token:** 401, and nothing changes?
+10. **The live connection's sign-in with a token this server obtained**, and what a
+    rejected token looks like there.
+11. **A command with an invalid token:** refused with 401, and nothing changes?
 
 ## API notes
 
