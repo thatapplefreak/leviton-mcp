@@ -61,6 +61,15 @@ Control: `PATCH /IotSwitches/{id}` with a partial body.
   after each. What the light looked like was not observed (no one watched).
 - ✅ A request matching the current state (`ON` to a switch already on, `OFF` to one off, the same `brightness`) answers
   200 and is echoed; `lastUpdated` moves; `prevLastUpdated` does not. No device report followed (0 of 6).
+- ✅ (2026-12-12, the server's own command tools on the same dimmer and fan, nine commands, all reported `accepted`)
+  A brightness or speed sent to a switch that was off went as exactly one PATCH; its reply carried `power: "ON"`, so
+  no power-on request followed. A brightness below the dimmer's `minLevel` was sent as the nearest allowed value, with
+  a note saying so. An `ON` to a switch already on was sent, answered 200 and reported with `same_state` true. The
+  `power` and `brightness` in every PATCH reply matched a `GET` of the switch made after the call. Each call took
+  about 0.25 to 0.33 s; there were no errors and no retries, and no websocket was opened.
+- ✅ (2026-12-12, restoring the fan afterwards) A `GET` straight after a `brightness` PATCH once showed a `brightness`
+  other than the one just sent; a second restore pass set it. The cause was not established (possibly the record
+  lagging), so a single read after a PATCH may not always show the value just stored.
 - ✅ A PATCH with an invalid token answers HTTP 401 with JSON `{"error": {"statusCode": 401, "name": "Error",
   "message": "Authorization Required", "code": "AUTHORIZATION_REQUIRED"}}`. The switch's record did not change at all
   (`lastUpdated` included) and no notification was sent.
@@ -255,5 +264,6 @@ The per-device `energyConsumptionFor*` endpoints were not needed and remain unex
 - What a notification looks like when someone presses the physical switch (expected: `power` plus a `chgReason`).
   Needs a person at the switch.
 - How quickly `connected` follows a switch going offline and back. Needs a device to take offline.
+- Why a read straight after a PATCH once showed a `brightness` other than the one just sent (see Switches).
 - Live power: how quickly and at what threshold the hub reports a change at `bandwidth: 0`, and what live mode adds.
 - Two-factor login flow.

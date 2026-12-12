@@ -33,8 +33,8 @@ later.
 
 | | |
 |---|---|
-| Run live | Every read tool, over stdio, against one real account. The commands, on 2026-12-12, against one dimmable light and one fan: the step 2 code, which still waited for each device's own message, through the research script with its guards. |
-| Not yet run live | The current command results, which report cloud acceptance only ([issue #5](../../issues/5)): run on the two devices the owner agreed to, in the [live check](#live-checks) below, before relying on them. `set_device_kind`. |
+| Run live | Every read tool, over stdio, against one real account. The commands, on 2026-12-12, against one dimmable light and one fan, through the research script with its guards: first the step 2 code, which still waited for each device's own message, then the current code, which reports cloud acceptance only ([issue #5](../../issues/5); see the [live checks](#live-checks) below). |
+| Not yet run live | `set_device_kind`. |
 | Not yet | HTTP mode against real clients. Two-factor sign-in (the server stops with an error). |
 
 An account with more than one home is refused: no tool takes or returns a brand ID.
@@ -345,7 +345,7 @@ issue, a pull request or a test.
 
 ## Live checks
 
-What remains to be seen against the real home, from the spec in
+What has been checked against the real home and what remains, from the spec in
 [issue #5](../../issues/5). Results go in `research/API.md`, without home data.
 
 **Settled on 2026-12-12** (one dimmable light and one fan):
@@ -363,6 +363,27 @@ What remains to be seen against the real home, from the spec in
 - Ten commands in about 4 seconds drew no rate limit.
 - A command with an invalid token is refused with 401, and nothing changes.
 
+**The current command results, checked on 2026-12-12** after the code review, on the
+same two devices (no other device), with the research script
+`research/tools/server_live.py` and its guards (usage at the top of the file; its log
+stays in the git-ignored `research/samples/`):
+
+- The server's command tools were run once: nine commands, and every call was
+  reported `accepted`.
+- A brightness to the light while it was off, and a speed to the fan while it was
+  off, each sent exactly one request. The cloud's reply recorded the device on, so no
+  power-on request followed.
+- A brightness below the light's minimum was set to the nearest allowed value, with a
+  note saying so.
+- A `turn_on` of the light while it was already on was sent and reported `accepted`
+  with `same_state` true.
+- Every `recorded` state matched a direct read of the record taken after the call.
+- Each call took about a quarter to a third of a second. There were no errors, no
+  retries and no websocket attempts.
+- The research script restored both devices. The fan needed its second restore pass:
+  the read straight after the first pass showed a value other than the one just sent
+  (cause not established).
+
 **Still to do** (each needs the owner; not needed before the current commands are
 used):
 
@@ -372,29 +393,6 @@ used):
 
 What the devices physically do with a brightness sent while off, or with a value at
 the end of the range, needs someone watching; it is not required here.
-
-**A short check of the current command results**, after the code review, on the two
-devices the owner agreed to (the dimmable light and the fan used on 2026-12-12; no
-other device), with the research script `research/tools/server_live.py` and its
-guards (usage at the top of the file; it restores both devices on every way out,
-signals included, and its log stays in the git-ignored `research/samples/`), starting
-from a state the owner accepts and ending in it:
-
-1. Read both with `list_devices` and note their state; the fan's speed must show
-   even if it is off.
-2. Light: `turn_off`; `set_brightness` inside its range (exactly one request,
-   `accepted`, `recorded` on at that value); the same again (one request,
-   `same_state`); `turn_on` (`same_state`, `recorded` brightness unchanged);
-   `turn_off`.
-3. Fan: `turn_off`; `set_speed` to a speed other than its stored one (exactly one
-   request, `accepted`, `recorded` on at that speed); `turn_on` (`same_state`);
-   `turn_off`.
-4. Restore both devices' starting state.
-
-For every call: the requests sent match the spec; the outcome, `before`,
-`recorded`, `same_state` and notes match; `recorded` matches a direct read of the
-record afterwards; no websocket was opened; the call took well under a second
-beyond its reads.
 
 ## API notes
 
