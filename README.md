@@ -375,8 +375,10 @@ the end of the range, needs someone watching; it is not required here.
 
 **A short check of the current command results**, after the code review, on the two
 devices the owner agreed to (the dimmable light and the fan used on 2026-12-12; no
-other device), with the research script and its guards, starting from a state the
-owner accepts and ending in it:
+other device), with the research script `research/tools/server_live.py` and its
+guards (usage at the top of the file; it restores both devices on every way out,
+signals included, and its log stays in the git-ignored `research/samples/`), starting
+from a state the owner accepts and ending in it:
 
 1. Read both with `list_devices` and note their state; the fan's speed must show
    even if it is off.

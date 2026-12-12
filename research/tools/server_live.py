@@ -4,9 +4,10 @@ Run it only for a live check the owner has agreed to, on the two devices they na
 
 usage (from the repo root):
 
-  uv run python research/tools/server_live.py --out <new folder> --room <room> \\
-      --light <light name> --fan <fan name> [--light-room <room>] [--fan-room <room>] \\
-      [--limit 12] [--dry-run] '<calls>'
+  uv run python research/tools/server_live.py --out research/samples/<new folder> \
+      --room <room> --light <light name> --fan <fan name> \
+      [--light-room <room>] [--fan-room <room>] [--limit 12] [--max-minutes 10] \
+      [--dry-run] '<calls>'
 
 <calls> is a JSON list of [tool, {arguments}], for example
   '[["list_devices", {}], ["turn_off", {"device": "<light name>"}]]'.
@@ -15,25 +16,33 @@ A command tool may name only one of the two devices, with `device` (and optional
 
 What it does:
 
-1. Refuses to start, sending nothing, if <new folder> exists, if a name does not match
-   exactly one device in its room (exact, case kept), if the light is a fan or the fan
-   is not one, or if either device's power and brightness cannot be read.
+1. Refuses to start, sending nothing, if <new folder> is not a new folder inside
+   research/samples/ (git-ignored: the log holds real names and IDs), if a name does
+   not match exactly one device in its room (exact, case kept), if the light is not a
+   dimmable light by its icon or the fan is not a fan, or if either device's power and
+   brightness cannot be read.
 2. Saves both devices' original power and brightness in <new folder>/original.json.
 3. Runs the calls through the server (built as ``leviton_mcp.server.main`` builds it,
    using a copy of the cached token; it cannot sign in). Before and after each call
    both devices are read directly (GET only). Everything goes to
    <new folder>/run.jsonl. A read answered 5xx, or that cannot reach the cloud, is
-   retried with waits for up to 3 minutes; then the run stops.
-4. Always restores both devices, in a ``finally``, on every way out: the end of the
-   calls, an error, a refused request, the limit being reached, Ctrl-C. Each device
-   on its own (a failure on one does not skip the other), with the single-field PATCH
-   only: brightness first, then power, so a device that was off ends off. Reads and
-   the restore itself are retried as in 3. A fresh read then checks it.
+   retried with waits for up to 3 minutes; then the run stops. The calls stop too on
+   Ctrl-C (SIGINT), on SIGTERM, and after --max-minutes (default 10).
+4. Always restores both devices on every way out: the end of the calls, an error, a
+   refused request, the limit, the time limit, SIGINT or SIGTERM. Each device on its
+   own (a failure on one does not skip the other), with the single-field PATCH only:
+   brightness first, then power, so a device that was off ends off. Reads and the
+   restore itself are retried as in 3. A fresh read checks it; then, because the cloud
+   may still apply a slow request, it waits 15 seconds, reads both again, and restores
+   and checks once more any device that differs. Once the restore has begun, SIGINT
+   and SIGTERM do not stop it: each prints a line saying the restore continues. The
+   result is also written to <new folder>/restore.json.
 
 Its last lines are one per device: ``RESTORED <role>: <name>`` or
 ``NOT RESTORED <role>: <name>``. Exit status: 0 when every call ran and both were
-restored; 2 when the run stopped early but both were restored; 1 when either was not
-restored, or it refused to start.
+restored; 2 when the run stopped early (or was interrupted) but both were restored;
+1 when either was not restored, or it refused to start. A signal before the devices'
+original state is saved just stops it: nothing has been sent by then.
 
 Guards on every request the server sends: no method but GET and PATCH; a PATCH only to
 the two resolved devices, only when the server's own fresh read in the same call
@@ -50,10 +59,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import importlib
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -72,6 +83,9 @@ from leviton_mcp.redact import install_log_scrubbing, register_secret
 from leviton_mcp.server import build_server
 
 LIMIT = 12
+MAX_MINUTES = 10.0  # for the calls; the restore always runs after them
+SETTLE = 15.0  # seconds to wait before checking the restored devices again
+SAMPLES = Path(__file__).resolve().parents[2] / "research" / "samples"  # git-ignored
 FAN_LEVELS = (25, 50, 75, 100)
 BASE = "https://my.leviton.com/api"
 TOKEN_FILE = Path.home() / ".local/state/leviton-mcp/token.json"
@@ -115,6 +129,7 @@ class Harness:
         clock: Callable[[], float] = time.monotonic,
         retry_for: float = RETRY_FOR,
         retry_wait: float = RETRY_WAIT,
+        settle: float = SETTLE,
         echo: Callable[[str], None] = print,
     ) -> None:
         self.out = out
@@ -123,6 +138,8 @@ class Harness:
         self.dry_run = dry_run
         self.sleep, self.clock, self.echo = sleep, clock, echo
         self.retry_for, self.retry_wait = retry_for, retry_wait
+        self.settle = settle
+        self.stop_reason: str | None = None  # why the calls were cut short from outside
         self.counts: dict[str, int] = {}  # command PATCHes per device in this run
         self.names_seen: dict[str, Any] = {}  # from the server's own read in this call
         self.events: list[dict[str, Any]] = []
@@ -222,7 +239,21 @@ class Harness:
             raise Stop(f"read {target.role}: it no longer has the expected name")
         return record
 
-    async def restore_one(self, raw: httpx2.AsyncClient, token: str, target: Target) -> bool:
+    async def restore_all(self, raw: httpx2.AsyncClient, token: str) -> dict[str, bool]:
+        """Restore both devices, wait, then check both again and restore once more any
+        that differs: the cloud may still apply a slow request after the first check."""
+        for target in self.targets:
+            await self.restore_one(raw, token, target)
+        self.echo(f"   waiting {self.settle:.0f} s, then checking both devices again")
+        await self.sleep(self.settle)
+        restored = {}
+        for target in self.targets:
+            restored[target.role] = await self.restore_one(raw, token, target, again=True)
+        return restored
+
+    async def restore_one(
+        self, raw: httpx2.AsyncClient, token: str, target: Target, *, again: bool = False
+    ) -> bool:
         """Put one device back to its saved power and brightness, and check it."""
         try:
             record = await self.read(raw, token, target)
@@ -240,7 +271,7 @@ class Harness:
         except Exception as exc:  # anything: the other device must still be restored
             self.echo(f"   restore {target.role} failed: {exc}")
             restored, found = False, None
-        self.log(kind="restore", role=target.role, restored=restored, found=found)
+        self.log(kind="restore", role=target.role, again=again, restored=restored, found=found)
         return restored
 
     async def _restore_patch(
@@ -363,8 +394,12 @@ async def resolve(brand: Any, harness: Harness, raw: httpx2.AsyncClient, token: 
         if len(matches) != 1:
             raise Stop(f"{len(matches)} devices match the {target.role}'s name in its room")
         (device,) = matches
-        if (device.control == "fan_speeds") != target.is_fan:
-            raise Stop(f"the {target.role} is {'not ' if target.is_fan else ''}a fan")
+        if target.is_fan and (device.kind != "fan" or device.control != "fan_speeds"):
+            raise Stop("the fan is not a fan")
+        if not target.is_fan and (
+            device.kind != "light" or not device.kind_from_icon or device.control != "dimmer"
+        ):
+            raise Stop("the light is not a dimmable light by its icon")
         target.switch_id = device.key
     if harness.targets[0].switch_id == harness.targets[1].switch_id:
         raise Stop("the light and the fan are the same device")
@@ -384,6 +419,7 @@ async def run(
     inner: httpx2.AsyncBaseTransport | None = None,
     token_file: Path = TOKEN_FILE,
     timings: Timings | None = None,
+    samples_dir: Path = SAMPLES,
     **harness_options: Any,
 ) -> int:
     """The whole run. Returns the exit status. *inner* replaces the network in tests."""
@@ -392,9 +428,12 @@ async def run(
         Target("light", args.light, args.light_room or args.room),
         Target("fan", args.fan, args.fan_room or args.room),
     ]
-    out = Path(args.out)
+    out = Path(args.out).resolve()
     try:
         calls = check_calls(json.loads(args.calls), targets)
+        samples = samples_dir.resolve()
+        if out == samples or not out.is_relative_to(samples):
+            raise Stop(f"--out must be a new folder inside {samples_dir}")
         out.mkdir(parents=True, exist_ok=False)
     except (Stop, ValueError, FileExistsError) as exc:
         echo(f"NOT STARTED: {exc}")
@@ -421,18 +460,65 @@ async def run(
         timings=timings,
     )
     raw = httpx2.AsyncClient(base_url=BASE, transport=network, trust_env=False, timeout=30)
+    loop = asyncio.get_running_loop()
+    handled: list[signal.Signals] = []
     try:
         try:
             await resolve(brand, harness, raw, token)
         except Exception as exc:
             echo(f"NOT STARTED: {exc}")
             return 1
-        stopped = await _calls(brand, settings, harness, raw, token, calls)
-        restored = await _restore(harness, raw, token)
+        # From here on something may be sent, so every way out goes through the restore.
+        calls_task = asyncio.create_task(_calls(brand, settings, harness, raw, token, calls))
+        restoring = False
+
+        def on_signal(number: signal.Signals) -> None:
+            harness.log(kind="signal", signal=number.name, restoring=restoring)
+            if restoring:
+                echo(f"   {number.name} received: the restore is continuing, and ends with "
+                     "RESTORED or NOT RESTORED for each device")  # fmt: skip
+            elif harness.stop_reason is None and not calls_task.done():
+                harness.stop_reason = f"interrupted ({number.name})"
+                calls_task.cancel()
+            else:
+                echo(f"   {number.name} received: already stopping; the restore follows")
+
+        for number in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(number, on_signal, number)
+            handled.append(number)
+        try:
+            await asyncio.wait({calls_task}, timeout=args.max_minutes * 60)
+        except asyncio.CancelledError:  # the run itself was cancelled
+            harness.stop_reason = harness.stop_reason or "interrupted"
+        if not calls_task.done():
+            harness.stop_reason = harness.stop_reason or (
+                f"the time limit of {args.max_minutes:g} minutes was reached"
+            )
+            calls_task.cancel()
+        stopped = await _settled(calls_task, echo)
+        restoring = True
+        restored = await _settled(asyncio.create_task(harness.restore_all(raw, token)), echo)
+        with contextlib.suppress(OSError):  # the lines below are what must not be lost
+            (out / "restore.json").write_text(
+                json.dumps(
+                    {
+                        t.role: {
+                            "restored": restored[t.role],
+                            "original": {"power": t.power, "brightness": t.brightness},
+                        }
+                        for t in targets
+                    },
+                    indent=2,
+                )
+            )
     finally:
+        for number in handled:
+            loop.remove_signal_handler(number)
         await raw.aclose()
         await brand.close()
         shutil.rmtree(tmp, ignore_errors=True)
+    if harness.stop_reason:
+        stopped = True
     for target in targets:
         echo(f"{'RESTORED' if restored[target.role] else 'NOT RESTORED'} {target.role}: "
              f"{target.name}")  # fmt: skip
@@ -441,11 +527,16 @@ async def run(
     return 2 if stopped else 0
 
 
-async def _restore(harness: Harness, raw: httpx2.AsyncClient, token: str) -> dict[str, bool]:
-    restored = {}
-    for target in harness.targets:
-        restored[target.role] = await harness.restore_one(raw, token, target)
-    return restored
+async def _settled(task: asyncio.Task[Any], echo: Callable[[str], None]) -> Any:
+    """The task's result. A cancellation of the run while waiting does not reach the task:
+    the wait goes on."""
+    while True:
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done():
+                raise
+            echo("   interrupted: waiting for the current step to finish")
 
 
 async def _calls(
@@ -504,8 +595,9 @@ async def _calls(
                 if harness.refused:
                     raise Stop(f"a request was refused: {harness.refused}")
     except asyncio.CancelledError:
-        harness.echo("STOPPED: interrupted")
-        harness.log(kind="stopped", reason="interrupted")
+        reason = harness.stop_reason or "interrupted"
+        harness.echo(f"STOPPED: {reason}")
+        harness.log(kind="stopped", reason=reason)
         return True
     except Exception as exc:
         harness.echo(f"STOPPED: {exc}")
@@ -516,13 +608,16 @@ async def _calls(
 
 def parse(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Drive the server against two real devices.")
-    parser.add_argument("--out", required=True, help="a new folder for the log")
+    parser.add_argument("--out", required=True, help="a new folder in research/samples/")
     parser.add_argument("--room", required=True, help="the devices' room")
     parser.add_argument("--light", required=True, help="the light's exact name")
     parser.add_argument("--fan", required=True, help="the fan's exact name")
     parser.add_argument("--light-room", help="the light's room, if not --room")
     parser.add_argument("--fan-room", help="the fan's room, if not --room")
     parser.add_argument("--limit", type=int, default=LIMIT, help="command PATCHes per device")
+    parser.add_argument(
+        "--max-minutes", type=float, default=MAX_MINUTES, help="time for the calls"
+    )
     parser.add_argument("--dry-run", action="store_true", help="send no PATCH at all")
     parser.add_argument("calls", help="JSON list of [tool, {arguments}]")
     return parser.parse_args(argv)

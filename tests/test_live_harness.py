@@ -1,27 +1,29 @@
 """The research harness that drives the server against two real devices
 (`research/tools/server_live.py`), run here only against the fake cloud: it refuses to
-start unless it can restore, it always restores both devices, and its guards hold."""
+start unless it can restore, it always restores both devices, also on real signals, and
+its guards hold."""
 
 import asyncio
-import importlib.util
 import json
+import os
+import signal
+import subprocess
 import sys
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx2
 import pytest
 
+from leviton_mcp.leviton.adapter import Timings
+
 from .cloud import HANG, TOKEN, login_response, switch
 from .conftest import FAST
+from .harness_child import load_harness
 
-_spec = importlib.util.spec_from_file_location(
-    "server_live", Path(__file__).parents[1] / "research" / "tools" / "server_live.py"
-)
-assert _spec is not None and _spec.loader is not None
-live = importlib.util.module_from_spec(_spec)
-sys.modules["server_live"] = live  # its dataclasses look their module up there
-_spec.loader.exec_module(live)
+live = load_harness()
+REPO = Path(__file__).parents[1]
 
 LAMP, FAN = 201, 202  # Study Lamp (Study, on at 40), Den Fan (Den, on at 50)
 ORIGINAL = {"light": {"power": "ON", "brightness": 40}, "fan": {"power": "ON", "brightness": 50}}
@@ -59,16 +61,17 @@ def token_file(tmp_path) -> Path:
 def harness(cloud, tmp_path, token_file):
     """Run the harness; returns (exit status, printed lines)."""
 
-    async def run(calls, *extra, out=None, light="Study Lamp", timings=FAST):
+    async def run(calls, *extra, out=None, light="Study Lamp", timings=FAST, fake=None):
         lines: list[str] = []
         argv = ["--out", str(out or tmp_path / "run"), "--room", "Study", "--light", light,
                 "--fan", "Den Fan", "--fan-room", "Den", *extra, json.dumps(calls)]  # fmt: skip
-        fake = FakeTime()
+        fake = fake or FakeTime()
         status = await live.run(
             live.parse(argv),
             inner=cloud.transport(),
             token_file=token_file,
             timings=timings,
+            samples_dir=tmp_path,
             sleep=fake.sleep,
             clock=fake.clock,
             echo=lines.append,
@@ -140,6 +143,13 @@ async def test_it_refuses_to_start_in_a_folder_that_exists(cloud, harness, tmp_p
             switch(299, "Study Lamp", "D26HD", "bulb", 11, power="ON", brightness=60)),
          "Study Lamp"),  # two devices with the name in the room
         (lambda cloud: cloud.switch(FAN).update(residentialRoomId=11), "Den Fan"),  # a fan
+        (lambda cloud: cloud.switch(LAMP).update(customType="plugin"), "Study Lamp"),  # appliance
+        (lambda cloud: cloud.switch(LAMP).update(customType="fireplace"), "Study Lamp"),
+        (lambda cloud: cloud.switch(LAMP).update(customType="dimmer"), "Study Lamp"),  # no icon
+        (lambda cloud: cloud.switch(LAMP).update(model="D215S", canSetLevel=False),
+         "Study Lamp"),  # cannot dim
+        (lambda cloud: cloud.switch(FAN).update(customType="exhaust-fan", model="D215S",
+                                                canSetLevel=False), "Study Lamp"),  # no fan
     ],
 )  # fmt: skip
 async def test_it_refuses_to_start_unless_each_name_is_one_device_in_its_room(
@@ -216,7 +226,7 @@ async def test_the_limit_stops_the_run_but_never_the_restore(cloud, harness):
 
 
 async def test_one_failed_restore_does_not_skip_the_other(cloud, harness):
-    cloud.patch_replies[LAMP] = [200, 400]  # the call, then the restore
+    cloud.patch_replies[LAMP] = [200, 400, 400]  # the call, the restore, the second try
     status, lines = await harness(
         [["turn_off", {"device": "Study Lamp"}], ["turn_off", {"device": "Den Fan"}]]
     )
@@ -235,8 +245,6 @@ async def test_a_restore_that_cannot_reach_the_cloud_is_tried_again(cloud, harne
 async def test_an_interrupted_run_still_restores(cloud, harness):
     """Ctrl-C reaches the run as a cancellation of its task."""
     cloud.patch_replies[FAN] = [HANG]
-    from leviton_mcp.leviton.adapter import Timings
-
     task = asyncio.create_task(
         harness(
             [["turn_off", {"device": "Study Lamp"}], ["turn_off", {"device": "Den Fan"}]],
@@ -326,3 +334,148 @@ def test_a_websocket_is_refused_and_logged(guard):
     with pytest.raises(RuntimeError, match="must not open a websocket"):
         websockets.asyncio.client.connect("wss://socket.example.invalid")
     assert '"kind": "ws-refused"' in (guard.out / "run.jsonl").read_text()
+
+
+@pytest.mark.parametrize("where", ["outside", "itself"])
+async def test_it_refuses_a_folder_outside_the_git_ignored_samples(cloud, harness, tmp_path, where):
+    out = tmp_path.parent / "elsewhere" if where == "outside" else tmp_path
+    status, lines = await harness([["list_devices", {}]], out=out)
+    assert status == 1 and "must be a new folder inside" in lines[-1]
+    assert cloud.sent == [] and not (tmp_path.parent / "elsewhere").exists()
+
+
+def test_the_samples_folder_is_the_git_ignored_one():
+    assert live.SAMPLES == REPO / "research" / "samples"
+    ignored = subprocess.run(
+        ["git", "check-ignore", "-q", str(live.SAMPLES / "any-run" / "run.jsonl")], cwd=REPO
+    )
+    assert ignored.returncode == 0
+
+
+class LateChange(FakeTime):
+    """While the harness waits before its second check, the cloud applies a slow request."""
+
+    def __init__(self, cloud, change) -> None:
+        super().__init__()
+        self.cloud, self.change, self.waits = cloud, change, []
+
+    async def sleep(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        if seconds == 15:
+            self.change(self.cloud)
+        await super().sleep(seconds)
+
+
+async def test_after_15_seconds_both_are_checked_again_and_restored_once_more(cloud, harness):
+    fake = LateChange(cloud, lambda cloud: cloud.switch(LAMP).update(power="OFF"))
+    status, lines = await harness([["turn_off", {"device": "Study Lamp"}]], fake=fake)
+    assert 15 in fake.waits
+    assert status == 0 and restored_lines(lines) == ALL_RESTORED
+    assert cloud.patches() == [(LAMP, {"power": "OFF"}), (LAMP, {"power": "ON"}),
+                               (LAMP, {"power": "ON"})]  # fmt: skip
+    assert state(cloud, LAMP) == ORIGINAL["light"]
+
+
+async def test_a_late_change_that_cannot_be_undone_is_not_restored(cloud, harness):
+    cloud.patch_replies[FAN] = [200, 200, 400]  # the call, the restore, the second restore
+    fake = LateChange(cloud, lambda cloud: cloud.switch(FAN).update(brightness=75))
+    status, lines = await harness([["turn_off", {"device": "Den Fan"}]], fake=fake)
+    assert status == 1
+    assert restored_lines(lines) == ["RESTORED light: Study Lamp", "NOT RESTORED fan: Den Fan"]
+
+
+async def test_the_time_limit_stops_the_calls_and_restores(cloud, harness, tmp_path):
+    cloud.patch_replies[FAN] = [HANG]
+    status, lines = await harness(
+        [["turn_off", {"device": "Study Lamp"}], ["turn_off", {"device": "Den Fan"}]],
+        "--max-minutes", "0.01",
+        timings=Timings(request=30.0, retry_pause=0.05),
+    )  # fmt: skip
+    assert status == 2
+    assert "STOPPED: the time limit of 0.01 minutes was reached" in lines
+    assert restored_lines(lines) == ALL_RESTORED
+    record = json.loads((tmp_path / "run" / "restore.json").read_text())
+    assert record == {role: {"restored": True, "original": ORIGINAL[role]} for role in ORIGINAL}
+
+
+# --- real signals, in a process of its own ----------------------------------------------------
+
+TWO_CALLS = [["turn_off", {"device": "Study Lamp"}], ["turn_off", {"device": "Den Fan"}]]
+IN_A_CALL = [202, {"power": "OFF"}, 5]  # the fan's command, in flight
+IN_LIGHT_RESTORE = [201, {"power": "ON"}, 1.5]
+IN_FAN_RESTORE = [202, {"power": "ON"}, 1.5]
+CONTINUING = "received: the restore is continuing, and ends with RESTORED or NOT RESTORED"
+FINAL = {"201": {"power": "ON", "brightness": 40}, "202": {"power": "ON", "brightness": 50}}
+
+
+def run_child(slow, signals):
+    """Run the harness in its own process; send each (marker, signal) when the marker is
+    printed. Returns (exit status, printed lines, error output)."""
+    config = {"calls": TWO_CALLS, "slow": slow}
+    child = subprocess.Popen(
+        [sys.executable, "-m", "tests.harness_child", json.dumps(config)],
+        cwd=REPO,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    watchdog = threading.Timer(60, child.kill)
+    watchdog.start()
+    lines, pending = [], list(signals)
+    assert child.stdout is not None and child.stderr is not None
+    for line in child.stdout:
+        lines.append(line.rstrip("\n"))
+        while pending and pending[0][0] in line:
+            os.kill(child.pid, pending.pop(0)[1])
+    status = child.wait()
+    watchdog.cancel()
+    errors = child.stderr.read()
+    assert pending == [], (lines, errors)
+    return status, lines, errors
+
+
+def check_restored(status, lines, errors, expected_status):
+    assert status == expected_status, (lines, errors)
+    assert "Traceback" not in errors, errors
+    final, problems = lines[-2], lines[-1]
+    assert lines[-4:-2] == ALL_RESTORED, lines
+    assert json.loads(final.removeprefix("FINAL ")) == FINAL
+    assert json.loads(problems.removeprefix("PROBLEMS ")) == []
+
+
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_during_a_call_stops_the_calls_and_restores(number):
+    status, lines, errors = run_child([IN_A_CALL], [("SLOW 202", number)])
+    check_restored(status, lines, errors, 2)
+    assert f"STOPPED: interrupted ({number.name})" in lines
+
+
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.parametrize("during", [IN_LIGHT_RESTORE, IN_FAN_RESTORE])
+def test_a_signal_during_a_restore_does_not_stop_it(number, during):
+    status, lines, errors = run_child([during], [(f"SLOW {during[0]}", number)])
+    check_restored(status, lines, errors, 0)
+    assert any(f"{number.name} {CONTINUING}" in line for line in lines), lines
+
+
+def test_two_signals_in_a_row_during_a_call():
+    status, lines, errors = run_child(
+        [IN_A_CALL], [("SLOW 202", signal.SIGINT), ("SLOW 202", signal.SIGTERM)]
+    )
+    check_restored(status, lines, errors, 2)
+
+
+def test_a_signal_during_a_call_then_another_during_the_restore():
+    status, lines, errors = run_child(
+        [IN_A_CALL, IN_LIGHT_RESTORE],
+        [("SLOW 202", signal.SIGINT), ("SLOW 201", signal.SIGINT)],
+    )
+    check_restored(status, lines, errors, 2)
+    assert any(f"SIGINT {CONTINUING}" in line for line in lines), lines
+
+
+def test_two_signals_in_a_row_during_a_restore():
+    status, lines, errors = run_child(
+        [IN_LIGHT_RESTORE], [("SLOW 201", signal.SIGTERM), ("SLOW 201", signal.SIGINT)]
+    )
+    check_restored(status, lines, errors, 0)
