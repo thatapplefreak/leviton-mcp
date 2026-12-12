@@ -1,3 +1,7 @@
+---
+status: superseded by ADR-0004
+---
+
 # Commands wait for the device's own message and may report "unconfirmed"
 
 Leviton's cloud accepts a command instantly, which proves only that the cloud recorded it. The owner chose that after sending a command the server waits a few seconds for the device's own follow-up message and reports the result as unconfirmed when none arrives, rather than reporting every accepted command as sent or done.

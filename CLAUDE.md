@@ -35,7 +35,7 @@ Not in scope: rules that run on their own inside the server, Leviton scenes and 
 - Brightness outside a light's range goes to the nearest allowed value, and the result says what was set. Setting a brightness turns the light on.
 - Fan speeds are low, medium, high and max. Turning a fan on without a speed uses its last speed.
 - Turning on an open-flame appliance returns a flame warning for the assistant to pass on. Nothing is blocked, and turning one off gives no warning.
-- After sending, wait a few seconds for the device's own message; report "unconfirmed" when it does not arrive (`docs/adr/0003`). Refuse when the cloud shows the device offline. Never resend.
+- A command returns as soon as the cloud answers. Its result says the cloud accepted the command and what the cloud now records; it never says the device changed (`docs/adr/0004`, which replaces 0003). Refuse when the cloud shows the device offline. Never resend.
 
 ## Energy
 
@@ -66,7 +66,7 @@ Not in scope: rules that run on their own inside the server, Leviton scenes and 
 
 ## Open items
 
-- A more reliable confirmation signal: the device's own message seems to arrive only when its signal-strength reading changes, so "unconfirmed" may be common. This research needs live writes. On 2026-12-11 the owner chose no live tests for now, so step 2 is built against made-up data using only confirmed request formats, and the research and the live checks of commands wait until the owner names a device and a time.
+- No reliable sign exists that a device applied a command: a live test on 2026-12-12 showed the device's own message arrives only when its signal-strength reading changes. Results report cloud acceptance only (`docs/adr/0004`).
 - Public address: the funnel as documented serves only `subaru-mcp`. This server needs its own port or path, and its own GitHub OAuth app, which the owner creates.
 - How accurate the stored draw readings are has not been checked.
 - A separate, limited My Leviton account for the server: revisit after testing one against the real service.
