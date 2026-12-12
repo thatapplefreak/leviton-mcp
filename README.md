@@ -321,14 +321,19 @@ never logged:
 
 | File | |
 |---|---|
-| `history.jsonl` | The changes and the window starts and ends. Device changes are kept 90 days, occupancy changes 7 days; older ones are removed at start-up and every hour, and never shown. A damaged line is skipped and counted (`unreadable_lines`). |
-| `monitoring-status.json` | What the recorder is doing now, and the last time the connection was known to work. After a crash, the open window is ended there. |
+| `history.jsonl` | The changes and the window starts and ends, one JSON line each, each written whole in one call. Device changes are kept 90 days, occupancy changes 7 days; older ones are removed at start-up and every hour, and never shown. A damaged line is skipped and counted (`unreadable_lines`); a last line still being written is ignored. Empty lines are the recorder proving the file writable before each connection attempt; readers skip them and pruning removes them. |
+| `monitoring-status.json` | Rewritten every minute by the recording process: `state` (`connecting`, `monitoring`, `waiting_to_reconnect` with `next_attempt`, `sign_in_stopped`, `history_not_writable`, `stopped`), `window_started` and `confirmed_until` (the last time the connection was known to work, and never later than the history holds), `updated`, `devices_not_monitored` (devices whose key cannot be subscribed, when there are any) and `problem` (why it is not recording, in general terms, when it is not). Another process takes it as monitoring only while `updated` is at most 3 minutes old; otherwise `history` adds a `status_note`. After a crash, the open window is ended at `confirmed_until`. |
 | `recorder.lock` | Held by the recording process. |
 | `sent-commands.jsonl` | The command journal above. |
 
 A history, status or lock file others can read is refused (`CONFIG_INVALID`, and
-nothing is recorded) until it is made private. If the history cannot be written, the
-window ends, recording stops, and it resumes by itself once the file is writable.
+nothing is recorded) until it is made private. If the history cannot be written (a
+full disk, an exceeded quota), the window ends at the last moment the history took a
+write and no connection is attempted until a real write proves it writable again,
+retried with the same backoff as reconnects; recording then resumes by itself. An open
+window counts as monitored only up to its last message. When recording has stopped,
+`history` says why (`problem`), in general terms; details are in the server log, and the
+record mode exits with status 1 so that its service restarts it.
 
 **Occupancy.** `occupancy` reads the cloud fresh, like `list_devices`. It gives
 `since` only when the history shows the latest change to that occupancy and the server
@@ -406,7 +411,15 @@ its formatting is not kept.
   2 min, 5 min, then every 15 min, and start over only after a connection stayed
   ready for 10 minutes; two attempts are never within 5 s. A renewed token reconnects
   at once, at most once in 10 minutes. A refused sign-in on the socket keeps the token
-  and backs off. Not yet run against the real service.
+  and backs off. After any failed sign-in the recorder causes no other for 15 minutes.
+  Intervals use a monotonic clock, so a step of the wall clock cannot stretch or
+  shrink them. A message the connection cannot handle ends it (and the window) rather
+  than leaving a window open without proof. Not yet run against the real service.
+- Worst cases per hour, from these rules: at most 4 login requests from the recorder
+  while sign-in keeps failing (5 in a closed 60-minute span); while connections keep
+  failing, 8 attempts in the first hour and 4 an hour after that; in the worst mix (a
+  connection that lasts exactly 10 minutes, then two failures, over and over) about 15
+  connection attempts, so at most 15 sign-ins on the socket and about 31 home reads.
 - Nothing is resent: no request goes twice to a device, and no command is repeated
   by the server. Commands are limited by the cap above.
 - Tool results are built from brand-neutral fields only, and a scrubber drops
