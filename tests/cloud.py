@@ -264,6 +264,7 @@ class FakeCloud:
     overrides: dict[tuple[str, str], tuple[int, Any]] = field(default_factory=dict)
     sent: list[Sent] = field(default_factory=list)
     fail: Any = None  # an httpx2 exception class to raise instead of answering
+    problems: list[str] = field(default_factory=list)  # unconfirmed or unexpected requests
 
     def transport(self) -> httpx2.MockTransport:
         return httpx2.MockTransport(self.handle)
@@ -275,13 +276,23 @@ class FakeCloud:
         return [s for s in self.sent if s.method == "GET"]
 
     def handle(self, request: httpx2.Request) -> httpx2.Response:
+        """Answer one request. A problem is recorded as well as raised: the server turns
+        the raised error into an ``[INTERNAL]`` tool result, and the ``cloud`` fixture
+        fails the test on any recorded problem, so neither can be swallowed."""
+        try:
+            return self._handle(request)
+        except AssertionError as problem:
+            self.problems.append(str(problem))
+            raise
+
+    def _handle(self, request: httpx2.Request) -> httpx2.Response:
         if self.fail is not None:
             raise self.fail("canned failure", request=request)
         method, path = request.method, request.url.path
         body = json.loads(request.content) if request.content else None
         query = dict(request.url.params)
         self.sent.append(Sent(method, path, query, dict(request.headers), body))
-        if not any(m == method and re.fullmatch(p, path) for m, p in ALLOWED):
+        if not is_confirmed(method, path):
             raise AssertionError(f"request outside the confirmed list: {method} {path}")
         if request.url.host != "my.leviton.com" or request.url.scheme != "https":
             raise AssertionError(f"request to an unexpected host: {request.url.host}")
@@ -326,6 +337,10 @@ class FakeCloud:
             source = self.breakers if parts[2] == "residentialBreakers" else self.cts
             return ok(source.get(parts[1], []))
         raise AssertionError(f"no canned reply for {path}")
+
+
+def is_confirmed(method: str, path: str) -> bool:
+    return any(m == method and re.fullmatch(p, path) for m, p in ALLOWED)
 
 
 def ok(payload: Any) -> httpx2.Response:

@@ -152,14 +152,15 @@ Whole home, with a per-hub, per-breaker and per-CT breakdown in one response. Da
 | `GET /Residences/getAllEnergyConsumptionForDay` | `id, startDay, timezone, access_token` | 24 hourly, local midnight to 23:00 of `startDay` |
 | `…ForWeek` | `id, startDay, timezone, access_token` | 7 daily, ending the day before `startDay` |
 | `…ForMonth` | `id, billingDayInMonth, timezone, access_token` | 30 daily, ending the day before the date given |
-| `…ForYear` | `id, billingDayInEndMonth, timezone, access_token` | 12 monthly, January to the month of the date given |
+| `…ForYear` | `id, billingDayInEndMonth, timezone, access_token` | 12 monthly, January to December when called in December (⚠️ see below) |
 
 ✅ (2026-12-11, all four views) With today's local date as `YYYY-MM-DD` in the date parameter of every view
 and the residence's `timezone.id` as `timezone`, each call answered HTTP 200 with the row ranges above. In the
 day view, hours that have not started yet are present with zero values. Row `timestamp` is
 `YYYY-MM-DD HH:MM:SS.000000000` (local) for hourly, monthly and 30-day rows, and `YYYY-MM-DD` for 7-day rows.
 The year view in that run had a January-to-current-month range; whether that is "this calendar year" or
-"12 months ending this month" could not be told apart in December.
+"12 months ending this month" could not be told apart in December. ⚠️ Repeat this check in January or later.
+Until then the server describes the range as unconfirmed and drops any month after the current one.
 
 Response shape:
 

@@ -28,6 +28,7 @@ from leviton_mcp.tools import Reads
 _LOGGER = logging.getLogger(__name__)
 
 SERVER_NAME = "leviton"
+TRANSPORTS = ("stdio", "http")
 
 INSTRUCTIONS = """\
 Read-only access to the lights, fans, appliances and electricity use of the owner's
@@ -37,6 +38,8 @@ home, through the My Leviton cloud.
 - Device state is as the cloud last recorded it.
   Offline devices show their last known state.
 - Draw is only as recent as each panel's last reported change.
+- The `12_months` usage view ends with this month. Whether it covers the calendar
+  year or the last 12 months is not confirmed: say so if it matters.
 - Circuits that are not metered have no figures of their own: say so, never estimate.
 - Room, panel and circuit names must match the lists exactly (case is ignored). On a
   mismatch the error lists the real names: ask the owner which one they meant, and
@@ -145,7 +148,8 @@ def build_server(brand: Brand, settings: Settings, auth: Any = None) -> FastMCP:
             Literal["day", "7_days", "30_days", "12_months"],
             Field(
                 description="day: today by hour up to now. 7_days and 30_days: the days "
-                "before today. 12_months: the months ending with this one."
+                "before today. 12_months: up to 12 months by month, ending with this one; "
+                "whether that is the calendar year or the last 12 months is not confirmed."
             ),
         ],
         panel: PanelName = None,
@@ -173,11 +177,15 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="leviton-mcp", description=__doc__)
     parser.add_argument(
         "--transport",
-        choices=("stdio", "http"),
-        default=os.environ.get("LEVITON_MCP_TRANSPORT", "stdio"),
-        help="stdio for a local client (default); http for remote clients through a tunnel",
+        choices=TRANSPORTS,
+        default=None,
+        help="stdio for a local client (default); http for remote clients through a tunnel. "
+        "Overrides LEVITON_MCP_TRANSPORT.",
     )
     args = parser.parse_args(argv)
+    # argparse does not check a default against `choices`, so the setting is checked here:
+    # a typo must not fall through to HTTP mode.
+    transport = args.transport or os.environ.get("LEVITON_MCP_TRANSPORT", "stdio")
 
     install_log_scrubbing()
     # stdout carries the MCP protocol on stdio, so logs go to stderr.
@@ -192,13 +200,16 @@ def main(argv: list[str] | None = None) -> None:
 
     from leviton_mcp.leviton import connect
 
+    if transport not in TRANSPORTS:
+        _LOGGER.error("LEVITON_MCP_TRANSPORT must be stdio or http.")
+        raise SystemExit(2)
     try:
         settings = Settings.from_env()
     except HomeError as exc:
         _LOGGER.error("%s", exc)
         raise SystemExit(2) from None
-    _LOGGER.info("Transport %s. Reads only.", args.transport)
-    if args.transport == "stdio":
+    _LOGGER.info("Transport %s. Reads only.", transport)
+    if transport == "stdio":
         build_server(connect(settings), settings).run(transport="stdio", show_banner=False)
         return
 

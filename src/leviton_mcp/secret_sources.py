@@ -23,12 +23,14 @@ from pathlib import Path
 from leviton_mcp import errors
 from leviton_mcp.config import Settings
 from leviton_mcp.errors import HomeError
-from leviton_mcp.private_files import refuse_if_shared
+from leviton_mcp.private_files import file_problem, refuse_if_shared
 from leviton_mcp.redact import redact, register_secret
 
 _LOGGER = logging.getLogger(__name__)
 
 ENV_FILE = "LEVITON_MCP_ENV_FILE"
+CODE = errors.AUTH_NOT_CONFIGURED
+WHAT = "Secrets file"
 ENV_OP_TOKEN = "OP_SERVICE_ACCOUNT_TOKEN"  # noqa: S105 (variable name, not a secret)
 
 
@@ -41,19 +43,14 @@ def read_env_file(path: Path) -> dict[str, str]:
     try:
         info = path.stat()
     except OSError:
-        raise HomeError(errors.AUTH_NOT_CONFIGURED, f"Cannot read secrets file {path}.") from None
+        raise file_problem(CODE, WHAT, path, "cannot be read.") from None
     if not stat.S_ISREG(info.st_mode):
-        raise HomeError(errors.AUTH_NOT_CONFIGURED, f"Secrets file {path} is not a regular file.")
+        raise file_problem(CODE, WHAT, path, "is not a regular file.")
     if info.st_uid != os.getuid():
-        raise HomeError(
-            errors.AUTH_NOT_CONFIGURED, f"Secrets file {path} is owned by another user."
-        )
-    refuse_if_shared(info.st_mode, path, "Secrets file")
+        raise file_problem(CODE, WHAT, path, "is owned by another user.")
+    refuse_if_shared(info.st_mode, path, WHAT)
     if _inside_git_repo(path):
-        raise HomeError(
-            errors.AUTH_NOT_CONFIGURED,
-            f"Secrets file {path} is inside a git repository. Move it outside.",
-        )
+        raise file_problem(CODE, WHAT, path, "is inside a git repository. Move it outside.")
     values: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
@@ -131,7 +128,7 @@ def resolve_secrets(
         raise HomeError(
             errors.AUTH_NOT_CONFIGURED,
             f"Missing {' and '.join(missing)}. Start the server with `op run`, or put "
-            f"them in {settings.default_env_file} (mode 0600).",
+            f"them in {settings.default_env_file.name} in the config directory (mode 0600).",
         )
 
     resolved: dict[str, str] = {}

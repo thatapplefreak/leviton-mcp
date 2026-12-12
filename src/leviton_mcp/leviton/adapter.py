@@ -142,7 +142,8 @@ def _circuit(record: dict[str, Any], hub_key: str) -> Circuit:
     watts = leg_watts = None
     if metered:
         legs = (_number(record.get("power")), _number(record.get("power2")))
-        watts = round(sum(leg or 0.0 for leg in legs))
+        if legs != (None, None):  # no reading at all is not a reading of 0
+            watts = round(sum(leg or 0.0 for leg in legs))
         if poles == 2:
             leg_watts = tuple(None if leg is None else round(leg) for leg in legs)
     return Circuit(
@@ -161,7 +162,9 @@ def circuit_key(hub_key: str, position: int | str) -> str:
     return f"{hub_key}#{position}"
 
 
-def _usage_rows(raw: Any, view: View, latest: datetime | None) -> tuple[UsageRow, ...]:
+def _usage_rows(raw: Any, view: View, latest: datetime) -> tuple[UsageRow, ...]:
+    """Rows as brand rows. *latest* is the start of the current hour, local and naive;
+    rows that start after it (day view) or after its month (12-month view) are dropped."""
     if not isinstance(raw, list):
         raise _not_understood()
     rows = []
@@ -177,10 +180,12 @@ def _usage_rows(raw: Any, view: View, latest: datetime | None) -> tuple[UsageRow
         except ValueError:
             raise _not_understood() from None
         if view == "day":
-            if latest is not None and moment > latest:
+            if moment > latest:
                 continue  # an hour that has not started yet
             start = moment.strftime("%Y-%m-%dT%H:%M")
         else:
+            if view == "12_months" and (moment.year, moment.month) > (latest.year, latest.month):
+                continue  # a month that has not started yet
             start = moment.date().isoformat()
         rows.append(UsageRow(start, kwh, cost))
     return tuple(rows)
@@ -283,7 +288,7 @@ class MyLeviton:
         elif len(grid_legs) > 1:
             reason = "More than one whole-home measurement was found, so neither is used."
         elif grid_legs[0] == (None, None):
-            reason = "The whole-home measurement has no reading."
+            reason = "No whole-home draw has been reported."
         else:
             watts = round(sum(leg or 0.0 for leg in grid_legs[0]))
         return Panels(panels=tuple(panels), whole_home_watts=watts, whole_home_reason=reason)

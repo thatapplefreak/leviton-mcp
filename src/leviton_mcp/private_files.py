@@ -3,15 +3,30 @@
 State (the cached sign-in token, the signing key, OAuth state) lives
 in such files outside the repo. Writes are atomic. A file another user could read
 is refused rather than trusted, because it may already have leaked.
+
+Messages that reach clients name a file without its directory: the full path holds
+the owner's user name. The full path goes to the local log only.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 
 from leviton_mcp import errors
 from leviton_mcp.errors import HomeError
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def file_problem(code: str, what: str, path: Path, problem: str) -> HomeError:
+    """An error naming *path* by file name only, with the full path logged locally.
+
+    *problem* follows the name, as in "is readable by others".
+    """
+    _LOGGER.warning("%s %s %s", what, path, problem)
+    return HomeError(code, f"{what} {path.name} {problem}")
 
 
 def ensure_private_dir(path: Path) -> None:
@@ -41,13 +56,15 @@ def read_private_file(path: Path, what: str) -> str | None:
     try:
         return path.read_text(encoding="utf-8")
     except OSError:
-        raise HomeError(errors.AUTH_NOT_CONFIGURED, f"{what} {path} cannot be read.") from None
+        raise file_problem(errors.AUTH_NOT_CONFIGURED, what, path, "cannot be read.") from None
 
 
 def refuse_if_shared(mode: int, path: Path, what: str) -> None:
     """Raise ``AUTH_NOT_CONFIGURED`` if *mode* lets anyone but the owner read *path*."""
     if mode & 0o077:
-        raise HomeError(
+        raise file_problem(
             errors.AUTH_NOT_CONFIGURED,
-            f"{what} {path} is readable by others. Run: chmod 600 {path}",
+            what,
+            path,
+            f"is readable by others. Make it private: chmod 600 {path.name}",
         )

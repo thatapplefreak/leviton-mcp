@@ -16,7 +16,7 @@ HEAT_PUMP = {
 }
 FRESHNESS = (
     "As recent as each panel's last reported change. The cloud gives no time for that "
-    "change, and a steady load may not have been reported for a while."
+    "change, and a draw that has not changed may not have been reported for a while."
 )
 
 
@@ -166,3 +166,14 @@ async def test_a_missing_leg_shows_as_no_figure_but_counts_as_zero(cloud, client
     result = await data(client, "current_draw", circuit="Heat Pump")
     (heat_pump,) = result["circuits"]
     assert heat_pump["watts"] == 1510 and heat_pump["legs_watts"] == [1510, None]
+
+
+async def test_a_metered_circuit_with_no_reading_has_no_figure(cloud, client):
+    water_heater = cloud.breakers[HOUSE_HUB][0]
+    water_heater["power"] = water_heater["power2"] = None
+    result = await data(client, "current_draw", circuit="Water Heater")
+    (circuit,) = result["circuits"]
+    assert circuit["watts"] is None
+    assert "No draw has been reported" in circuit["watts_note"]
+    everything = await data(client, "current_draw")
+    assert everything["circuits"][-1]["name"] == "Water Heater"  # no figure sorts last

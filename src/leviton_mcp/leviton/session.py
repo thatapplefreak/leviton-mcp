@@ -9,7 +9,8 @@
   signs in once and retries that read once.
 - A rejected password, a two-factor request or a locked account stops all further
   sign-in until the server restarts: each attempt could lock the account or make
-  Leviton send the owner another code. A rate limit stops sign-in for 15 minutes.
+  Leviton send the owner another code. A rate limit, or a fresh token that is
+  rejected at once, stops sign-in for 15 minutes.
 - This server never sends a two-factor code.
 """
 
@@ -150,11 +151,15 @@ class MyLevitonSession:
         token = await self._current()
         reply = await self._send(path, query, token.value, token_in_query)
         if reply.status == 401:
+            # The login worked but its token did not. Signing in again at once would
+            # only repeat that, so wait as for a rate limit; a restart is not needed.
+            await self._discard(token)
             error = HomeError(
                 errors.AUTH_FAILURE,
-                f"My Leviton rejected a token straight after signing in. {_NOT_RETRIED}",
+                "My Leviton rejected a token straight after signing in. "
+                "Not signing in again for 15 minutes.",
             )
-            self._blocked, self._blocked_until = error, None
+            self._blocked, self._blocked_until = error, self._clock() + RATE_LIMIT_PAUSE
             raise error
         return reply
 
@@ -205,7 +210,8 @@ class MyLevitonSession:
             if self._blocked_until is None or self._clock() < self._blocked_until:
                 raise self._blocked
             self._blocked = self._blocked_until = None
-        credentials = self._credentials()
+        # Reading secrets may run `op read` for many seconds: keep the event loop free.
+        credentials = await asyncio.to_thread(self._credentials)
         _LOGGER.info("Signing in to My Leviton")
         reply = await self._http.send(
             "POST",

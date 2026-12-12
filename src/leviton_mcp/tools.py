@@ -18,13 +18,13 @@ from leviton_mcp.errors import HomeError
 from leviton_mcp.kind_overrides import load_kind_overrides
 
 STATE_NOTE = "State is what the cloud last recorded. Offline devices show their last known state."
-SPEED_NOTE = "The stored level lies between two speeds; this is the nearest speed."
+SPEED_NOTE = "The fan was last recorded between two speeds; this is the nearest speed."
 NOT_METERED_NOTE = (
     "Circuits that are not metered have no figures of their own. Nothing is estimated for them."
 )
 FRESHNESS = (
     "As recent as each panel's last reported change. The cloud gives no time for that "
-    "change, and a steady load may not have been reported for a while."
+    "change, and a draw that has not changed may not have been reported for a while."
 )
 # Live check (2026-12): on a loaded two-pole circuit the second leg read no current and no
 # power, so whether the two legs add up to the circuit's draw could not be settled.
@@ -32,12 +32,21 @@ TWO_POLE_NOTE = (
     "A two-pole circuit: watts is the sum of the two legs as reported. Whether that is the "
     "circuit's full draw is not confirmed."
 )
+NO_READING_NOTE = (
+    "No draw has been reported for this circuit, so there is no figure. Nothing is estimated."
+)
 NO_RATE_NOTE = "No electricity rate is saved in the brand's app, so there are no cost figures."
+# Live check (2026-12): in December the calendar year and the 12 months ending this
+# month are the same months, so which one the cloud gives is not known yet.
+TWELVE_MONTHS = (
+    "Up to 12 months by month, ending with this month. Whether these are the calendar "
+    "year or the 12 months ending this month is not confirmed."
+)
 VIEW_DESCRIPTIONS: dict[str, str] = {
-    "day": "Today by hour, up to the current hour.",
+    "day": "Today by hour, up to this hour.",
     "7_days": "The 7 days before today, by day.",
     "30_days": "The 30 days before today, by day.",
-    "12_months": "The 12 months ending with this month, by month.",
+    "12_months": TWELVE_MONTHS,
 }
 # A kind filter value, and the kinds it includes. An open-flame appliance is an
 # appliance, so "appliance" includes them; "open_flame_appliance" narrows to them.
@@ -153,19 +162,19 @@ class Reads:
 
     async def usage(self, view: View, panel: str | None, circuit: str | None) -> dict[str, Any]:
         panel, circuit = _required_name(panel, "panel"), _required_name(circuit, "circuit")
-        scope: dict[str, Any] = {"level": "whole_home"}
+        scope: dict[str, Any] = {"covers": "whole_home"}
         key = None
         if panel is not None or circuit is not None:
             chosen_panel, chosen_circuit = _resolve(await self._panels(), panel, circuit)
             if chosen_circuit is not None:
                 scope = {
-                    "level": "circuit",
+                    "covers": "circuit",
                     "panel": chosen_panel.name,
                     "circuit": chosen_circuit.name,
                 }
                 key = ("circuit", chosen_circuit.key)
             else:
-                scope = {"level": "panel", "panel": chosen_panel.name}
+                scope = {"covers": "panel", "panel": chosen_panel.name}
                 key = ("panel", chosen_panel.key)
         usage = await self._brand.read_usage(view)
         if key is None:
@@ -207,7 +216,7 @@ class Reads:
             else:
                 chosen = [(chosen_panel, c) for c in chosen_panel.circuits if c.metered]
         circuits = [_draw_result(p, c) for p, c in chosen]
-        circuits.sort(key=lambda c: -(c["watts"] or 0))
+        circuits.sort(key=lambda c: (c["watts"] is None, -(c["watts"] or 0)))
         result["circuits"] = circuits
         result["panels_offline"] = [p.name for p in in_scope if not p.online]
         result["freshness"] = FRESHNESS
@@ -241,6 +250,9 @@ def _draw_result(panel: Panel, circuit: Circuit) -> dict[str, Any]:
     result: dict[str, Any] = {"panel": panel.name, "name": circuit.name, "watts": circuit.watts}
     if circuit.leg_watts is not None:
         result["legs_watts"] = list(circuit.leg_watts)
+    if circuit.watts is None:
+        result["watts_note"] = NO_READING_NOTE
+    elif circuit.leg_watts is not None:
         result["watts_note"] = TWO_POLE_NOTE
     return result
 

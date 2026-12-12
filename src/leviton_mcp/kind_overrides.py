@@ -20,6 +20,7 @@ from pathlib import Path
 from leviton_mcp import errors
 from leviton_mcp.brand import KINDS, Kind
 from leviton_mcp.errors import HomeError
+from leviton_mcp.private_files import file_problem
 
 VERSION = 1
 
@@ -47,7 +48,9 @@ def _no_repeats(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def _invalid(path: Path, problem: str) -> HomeError:
-    return HomeError(errors.CONFIG_INVALID, f"Kind override file {path} is refused: {problem}.")
+    return file_problem(
+        errors.CONFIG_INVALID, "Kind override file", path, f"is refused: {problem}."
+    )
 
 
 def load_kind_overrides(path: Path) -> dict[str, KindOverride]:
@@ -61,7 +64,9 @@ def load_kind_overrides(path: Path) -> dict[str, KindOverride]:
     if not stat.S_ISREG(info.st_mode):
         raise _invalid(path, "it is not a regular file")
     if info.st_mode & 0o077:
-        raise _invalid(path, f"others can read or change it. Run: chmod 600 {path}")
+        raise _invalid(
+            path, f"others can read or change it. Make it private: chmod 600 {path.name}"
+        )
     try:
         document = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_repeats)
     except _RepeatedName as repeated:

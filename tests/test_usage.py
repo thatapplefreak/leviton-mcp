@@ -82,14 +82,14 @@ async def test_the_day_view_stops_at_the_current_hour(client):
     assert result["total_kwh"] == round(sum(HOURS[:16]), 3)
     assert result["view"] == {
         "name": "day",
-        "description": "Today by hour, up to the current hour.",
+        "description": "Today by hour, up to this hour.",
     }
     assert result["time_zone"] == TIME_ZONE
 
 
 async def test_whole_home_scope_reads_the_top_level_totals(client):
     result = await data(client, "usage", view="7_days")
-    assert result["scope"] == {"level": "whole_home"}
+    assert result["scope"] == {"covers": "whole_home"}
     assert [r["start"] for r in result["rows"]] == days_before(7)
     assert result["rows"][0] == {"start": "2026-03-03", "kwh": 10.0, "cost": 1.6}
     assert result["total_kwh"] == 70.0
@@ -99,7 +99,7 @@ async def test_whole_home_scope_reads_the_top_level_totals(client):
 
 async def test_panel_scope_reads_that_panels_totals(client):
     result = await data(client, "usage", view="30_days", panel="barn panel")
-    assert result["scope"] == {"level": "panel", "panel": "Barn Panel"}
+    assert result["scope"] == {"covers": "panel", "panel": "Barn Panel"}
     assert len(result["rows"]) == 30
     assert result["rows"][0] == {"start": days_before(30)[0], "kwh": 2.4, "cost": 0.38}
     assert result["total_kwh"] == 72.0
@@ -108,7 +108,7 @@ async def test_panel_scope_reads_that_panels_totals(client):
 async def test_circuit_scope_reads_the_breaker_by_position(client):
     result = await data(client, "usage", view="12_months", circuit="Water Heater")
     assert result["scope"] == {
-        "level": "circuit",
+        "covers": "circuit",
         "panel": "House Panel",
         "circuit": "Water Heater",
     }
@@ -150,7 +150,7 @@ async def test_a_duplicate_circuit_name_is_ambiguous_until_the_panel_is_named(cl
 
 
 async def test_wrong_panel_and_circuit_names(client):
-    assert code_of(await error(client, "usage", view="day", panel="Shed")) == "UNKNOWN_PANEL"
+    assert code_of(await error(client, "usage", view="day", panel="Attic Panel")) == "UNKNOWN_PANEL"
     assert code_of(await error(client, "usage", view="day", circuit="Oven")) == "UNKNOWN_CIRCUIT"
 
 
@@ -203,3 +203,23 @@ async def test_late_in_the_evening_every_hour_of_the_day_is_kept(cloud, clock, c
     result = await data(client, "usage", view="day")
     assert len(result["rows"]) == 24
     assert energy_requests(cloud)[0].query["startDay"] == "2026-03-09"
+
+
+async def test_the_12_month_view_drops_months_after_this_one(cloud, client):
+    # Whether the cloud gives the calendar year or the 12 months ending this month is not
+    # confirmed. A calendar-year answer in March has months that have not started yet.
+    calendar_year = [f"2026-{m:02d}-01" for m in range(1, 13)]
+    cloud.energy["Year"] = (
+        200,
+        {"totals": [{"x": i + 1, "timestamp": f"{m} 00:00:00.000000000", "total": 0,
+                     "totalCost": 0} for i, m in enumerate(calendar_year)]},
+    )  # fmt: skip
+    result = await data(client, "usage", view="12_months")
+    assert [r["start"] for r in result["rows"]] == ["2026-01-01", "2026-02-01", "2026-03-01"]
+
+
+async def test_the_12_month_view_is_described_as_unconfirmed(client):
+    result = await data(client, "usage", view="12_months")
+    assert "not confirmed" in result["view"]["description"]
+    tools = {t.name: t for t in await client.list_tools()}
+    assert "not confirmed" in str(tools["usage"].input_schema)

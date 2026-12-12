@@ -27,4 +27,5 @@ def test_a_file_others_can_read_is_refused(tmp_path, mode):
     with pytest.raises(HomeError) as raised:
         read_private_file(path, "Test file")
     assert raised.value.code == errors.AUTH_NOT_CONFIGURED
-    assert f"chmod 600 {path}" in raised.value.message
+    assert "chmod 600 thing" in raised.value.message
+    assert str(tmp_path) not in raised.value.message  # the directory names the user

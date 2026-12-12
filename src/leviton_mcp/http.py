@@ -27,7 +27,12 @@ from fastmcp.server.auth.providers.github import GitHubTokenVerifier
 from leviton_mcp import errors
 from leviton_mcp.config import HTTP_HOST, Settings
 from leviton_mcp.errors import HomeError
-from leviton_mcp.private_files import ensure_private_dir, read_private_file, write_private_file
+from leviton_mcp.private_files import (
+    ensure_private_dir,
+    file_problem,
+    read_private_file,
+    write_private_file,
+)
 from leviton_mcp.redact import register_secret
 from leviton_mcp.secret_sources import op_read, resolve_secrets
 
@@ -92,7 +97,7 @@ def load_or_create_signing_key(settings: Settings) -> str:
     if text is not None:
         key = text.strip()
         if len(key) < 32:
-            raise HomeError(errors.AUTH_NOT_CONFIGURED, f"Signing key file {path} is corrupt.")
+            raise file_problem(errors.AUTH_NOT_CONFIGURED, "Signing key file", path, "is corrupt.")
     else:
         key = secrets.token_urlsafe(48)
         write_private_file(path, key + "\n")

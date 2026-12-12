@@ -49,7 +49,8 @@ class Circuit:
     poles: int | None
     rated_amps: int | None
     metered: bool
-    watts: int | None  # metered circuits only: the sum of the legs, a missing leg as 0
+    # Metered circuits only: the sum of the legs, one missing leg as 0; None with no reading.
+    watts: int | None
     leg_watts: tuple[int | None, ...] | None = None  # metered circuits with two poles
 
 

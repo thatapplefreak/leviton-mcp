@@ -60,8 +60,12 @@ def settings(tmp_path) -> Settings:
 
 
 @pytest.fixture
-def cloud() -> FakeCloud:
-    return FakeCloud()
+def cloud():
+    fake = FakeCloud()
+    yield fake
+    # An unconfirmed or unexpected request fails the test even when the server turned
+    # it into an error result that the test did not look at.
+    assert fake.problems == [], fake.problems
 
 
 @pytest.fixture
@@ -82,7 +86,7 @@ def make_server(settings, cloud, clock, env) -> Callable[..., Any]:
             transport=cloud.transport(),
             clock=clock,
             env=overrides.get("env", env),
-            op_reader=no_op,
+            op_reader=overrides.get("op_reader", no_op),
         )
         return build_server(brand, overrides.get("settings", settings))
 

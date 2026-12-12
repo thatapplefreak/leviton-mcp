@@ -76,7 +76,8 @@ again by itself when Leviton rejects it.
 - If Leviton asks for a two-factor code, the server stops with
   `TWO_FACTOR_REQUIRED` and sends no code. A separate interactive sign-in step is
   planned but not built.
-- A rate limit stops sign-in for 15 minutes.
+- A rate limit stops sign-in for 15 minutes. So does a fresh token that Leviton
+  rejects straight after signing in (`AUTH_FAILURE`).
 
 The home's ID, time zone and electricity rate are read once per process: restart
 the server after changing the rate in the My Leviton app.
@@ -120,6 +121,12 @@ generated on first start in `~/.local/state/leviton-mcp/oauth_signing_key`.
 
 Steps:
 
+> **Not yet run.** Steps 2 and 3 have not been carried out for this server: the
+> `systemctl` commands, the `curl` 401 check, the `tailscale funnel` command and the
+> port-8443 base URL were written for this README, and the funnel syntax in
+> particular was written from memory. Check each against the tool's own help
+> (`systemctl --help`, `tailscale funnel --help`) before relying on it.
+
 1. **GitHub OAuth app.** This server needs its own, separate from `subaru-mcp`'s.
    github.com > Settings > Developer settings > OAuth Apps > New. Homepage URL:
    the base URL. Authorization callback URL: `<base URL>/auth/callback`.
@@ -135,8 +142,9 @@ Steps:
 
    Logs: `journalctl --user -u leviton-mcp -f`.
 3. **Tunnel.** A Funnel serves one port per public port, and `subaru-mcp` already
-   uses 443. Give this server another Funnel port, for example 8443:
-   `tailscale funnel --bg --https=8443 8766`, and use
+   uses 443. Give this server another Funnel port, for example 8443, with something
+   like `tailscale funnel --bg --https=8443 8766` (not yet run: check the syntax
+   with `tailscale funnel --help`), and use
    `https://<machine>.<tailnet>.ts.net:8443` as the base URL. A path-based address
    on the shared port is refused by the settings check. Do this step last: it makes
    the server reachable from the internet.
@@ -154,8 +162,8 @@ nothing is substituted.
 | `list_devices` | Every device with its room, kind, kind source, online flag and state: on/off, brightness (dimmers that are on), speed (fans that are on). Optional `room` and `kind` filters. Also returns the room names and any kind override that matches no device. |
 | `what_is_on` | Only the devices that are on, in the home or one `room`, and how many devices are offline. |
 | `list_panels` | The panels and their circuits by position, and which circuits are metered. |
-| `usage` | kWh and cost for the whole home, one `panel` or one metered `circuit`, in a `view`: `day` (today by hour, up to now), `7_days`, `30_days` (the days before today), `12_months` (ending with this month). Cost uses the rate saved in the My Leviton app; without one there are no cost figures. |
-| `current_draw` | Watts now for the whole home (from the measurement where the supply enters the main panel) and each metered circuit, highest first; or one panel or circuit. Only as recent as each panel's last reported change. A two-pole circuit also shows each leg, and its total is marked unconfirmed. |
+| `usage` | kWh and cost for the whole home, one `panel` or one metered `circuit`, in a `view`: `day` (today by hour, up to now), `7_days`, `30_days` (the days before today), `12_months` (up to 12 months by month, ending with this month; whether that is the calendar year or the 12 months ending this month is not confirmed yet). Cost uses the rate saved in the My Leviton app; without one there are no cost figures. |
+| `current_draw` | Watts now for the whole home (from the measurement where the supply enters the main panel) and each metered circuit, highest first; or one panel or circuit. Only as recent as each panel's last reported change. A two-pole circuit also shows each leg, and its total is marked unconfirmed. A circuit with no reported draw has no figure. |
 
 State is what the cloud last recorded. Circuits that are not metered have no
 figures, and the tools say so rather than estimate. Errors look like
@@ -173,11 +181,11 @@ It comes from the icon picked for the device in the My Leviton app:
 | Appliance | `exhaust-fan`, `coffee`, `fountain`, `garage`, `gate`, `gfci-outlet`, `outdoor-plugin`, `plugin`, `receptacle`, `pool`, `straightener`, `schlage-lock`, `evse-charger`, `battery-circuit`, `breaker`, `bridge`, `load-center`, `ldata`, `lwhem` |
 | Light | `architect-lamp`, `bulb`, `led-bulb`, `cabinet`, `chandelier`, `christmas-lights`, `entryway-light`, `eyeball-light`, `flood-double`, `flood-single`, `floor-lamp`, `flush-mount`, `outdoor-lamp`, `pendant`, `recessed`, `recessed-group`, `sconce-indoor`, `sconce-outdoor`, `string-lights`, `table-lamp`, `torchiere-lamp`, `track-lights`, `tree`, `uplight`, `vanity`, `walkway-lights` |
 
-Generic icons that describe the control rather than the load (`default`,
+Generic icons that describe the control rather than what it powers (`default`,
 `switch`, `dimmer`, `motion-sensor`, `modular-dimmer`, `modular-switch`,
 `voice-dimmer`, `scene-controller-switch`, `scene-controller-switch-no-load`) and
 a missing icon give Light, or Fan on a fan-speed controller. Any other icon gives
-Appliance (or Fan on a fan-speed controller), so an unknown load is never one of
+Appliance (or Fan on a fan-speed controller), so an unknown device is never one of
 "the lights". These cases report `kind_source: default`.
 
 The `kind` filter `appliance` includes open-flame appliances;
@@ -230,8 +238,9 @@ uv run ruff check . && uv run ruff format --check .
 ```
 
 Tests drive the real MCP tools through FastMCP's in-memory client, with My
-Leviton's HTTP replaced by canned, invented replies. The canned transport fails
-any test that sends a request outside the confirmed list. Never put a real device,
+Leviton's HTTP replaced by canned, invented replies. The canned transport records
+any request outside the confirmed list, and the test fails at teardown even when the
+server turned that request into an error result. Never put a real device,
 room, panel or circuit name, an ID, a reading, a login or a token in an issue, a
 pull request or a test.
 

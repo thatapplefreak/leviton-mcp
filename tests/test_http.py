@@ -350,3 +350,39 @@ def test_a_base_url_with_a_port_is_accepted(http_settings):
 def test_the_sign_in_callback_is_the_base_url_plus_auth_callback(brand, http_settings):
     auth = http.build_auth(http_settings, OAuthSecrets("Ov23liFAKE", FAKE_CLIENT_SECRET), "k" * 64)
     assert str(auth._redirect_path) == "/auth/callback"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Host": "evil.example"},
+        {"Host": "home.example.ts.net.evil.example"},
+        {"Host": "192.0.2.7"},  # FastMCP matches host names only, and always admits loopback
+        {"Origin": "https://evil.example"},
+        {"Origin": "http://home.example.ts.net"},
+    ],
+)
+async def test_a_request_with_a_foreign_host_or_origin_is_refused(app, cloud, headers):
+    async with serving(app) as web:
+        reply = await web.post(
+            "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=headers
+        )
+    assert reply.status_code in (400, 403, 421), reply.status_code
+    assert cloud.sent == []
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Host": "127.0.0.1:8766"},
+        {"Host": "localhost:8766"},
+        {"Origin": "https://home.example.ts.net"},
+    ],
+)
+async def test_the_public_host_loopback_and_own_origin_reach_sign_in(app, headers):
+    async with serving(app) as web:
+        reply = await web.post(
+            "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=headers
+        )
+    assert reply.status_code == 401  # past the host rules, stopped at sign-in

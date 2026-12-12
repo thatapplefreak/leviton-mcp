@@ -23,6 +23,7 @@ from .cloud import (
     USER_ID,
     daily,
     energy,
+    is_confirmed,
     login_response,
 )
 from .conftest import call, code_of, data
@@ -127,7 +128,11 @@ async def test_no_result_contains_an_identifier_or_a_secret(cloud, settings, cli
 async def test_only_the_login_post_and_the_confirmed_gets_are_sent(cloud, settings, client):
     settings.token_path.unlink()
     cloud.login_replies = [(200, login_response(FRESH_TOKEN))]
-    await run_every_tool(client)
+    results = await run_every_tool(client)
+    assert [r.is_error for r in results] == [False] * 10 + [True]  # only the wrong room fails
+    assert code_of(results[-1].content[0].text) == "UNKNOWN_ROOM"
+    for sent in cloud.sent:
+        assert is_confirmed(sent.method, sent.path), (sent.method, sent.path)
     assert {s.method for s in cloud.sent} == {"GET", "POST"}
     (login,) = cloud.logins()
     assert login.body == {"email": EMAIL, "password": PASSWORD}  # never a code
@@ -213,3 +218,16 @@ async def test_one_log_line_per_call_and_outcome_without_arguments(client, caplo
         "Tool usage: called",
         "Tool usage: UNKNOWN_CIRCUIT",
     ]
+
+
+async def test_errors_name_files_without_their_directory(settings, client, tmp_path):
+    """A full path holds the owner's user name; clients get the file name only."""
+    settings.kind_overrides_path.parent.mkdir(parents=True, exist_ok=True)
+    settings.kind_overrides_path.write_text("{}")
+    settings.kind_overrides_path.chmod(0o644)
+    text = (await call(client, "list_devices")).content[0].text
+    assert "kind-overrides.json" in text and str(tmp_path) not in text
+    settings.kind_overrides_path.unlink()
+    settings.token_path.chmod(0o640)
+    text = (await call(client, "what_is_on")).content[0].text
+    assert "token.json" in text and str(tmp_path) not in text

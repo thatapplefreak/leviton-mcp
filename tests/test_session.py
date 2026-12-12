@@ -3,6 +3,7 @@
 import asyncio
 import json
 import stat
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -114,14 +115,20 @@ async def test_a_rejected_energy_token_is_handled_the_same_way(cloud, client):
     assert all("authorization" not in s.headers for s in energy)
 
 
-async def test_a_second_rejection_is_an_auth_failure_and_stops_sign_in(cloud, client):
+async def test_a_second_rejection_is_an_auth_failure_and_pauses_sign_in(cloud, client, clock):
     cloud.valid_tokens = set()
     cloud.accept_new_tokens = False
     cloud.login_replies = [(200, FRESH)]
     text = await error(client, "list_devices")
-    assert code_of(text) == "AUTH_FAILURE" and "not retried until the server restarts" in text
+    assert code_of(text) == "AUTH_FAILURE" and "15 minutes" in text
+    clock.now = NOW + timedelta(minutes=14)
     assert code_of(await error(client, "list_devices")) == "AUTH_FAILURE"
     assert len(cloud.logins()) == 1
+    clock.now = NOW + timedelta(minutes=15)
+    cloud.accept_new_tokens = True
+    cloud.login_replies = [(200, login_response(FRESH_TOKEN, created="2026-03-10T21:35:00.000Z"))]
+    await data(client, "list_devices")
+    assert len(cloud.logins()) == 2
 
 
 def without_cache(settings, cloud, status, payload=None):
@@ -230,3 +237,28 @@ async def test_two_homes_are_unsupported(cloud, client):
 async def test_a_service_error_on_a_read(cloud, client):
     cloud.overrides[("GET", "/api/Residences/4101/iotSwitches")] = (500, {"error": {}})
     assert code_of(await error(client, "list_devices")) == "SERVICE_UNAVAILABLE"
+
+
+async def test_reading_secrets_does_not_block_other_work(settings, cloud, make_server):
+    """`op read` can take seconds; the server must keep answering meanwhile."""
+    settings.token_path.unlink()
+    cloud.login_replies = [(200, FRESH)]
+
+    def slow_op(reference: str, token: str | None = None) -> str:
+        time.sleep(0.3)
+        return {"op://v/i/email": EMAIL, "op://v/i/password": PASSWORD}[reference]
+
+    env = {"LEVITON_EMAIL": "op://v/i/email", "LEVITON_PASSWORD": "op://v/i/password"}
+    ticks = 0
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    running = asyncio.create_task(ticker())
+    async with Client(make_server(env=env, op_reader=slow_op)) as client:
+        await data(client, "list_devices")
+    running.cancel()
+    assert ticks >= 20  # the loop kept turning through 0.6 s of `op read`

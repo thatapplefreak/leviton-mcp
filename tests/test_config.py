@@ -40,3 +40,16 @@ def test_main_exits_with_status_2_on_a_bad_setting(monkeypatch, tmp_path):
     with pytest.raises(SystemExit) as raised:
         main(["--transport", "stdio"])
     assert raised.value.code == 2
+
+
+@pytest.mark.parametrize("value", ["htpp", "HTTP ", "sse", "streamable-http"])
+def test_main_exits_with_status_2_on_an_unknown_transport(monkeypatch, tmp_path, value):
+    from leviton_mcp import http
+
+    monkeypatch.setenv("LEVITON_MCP_TRANSPORT", value)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "c"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "s"))
+    monkeypatch.setattr(http, "load_auth", lambda *a, **k: pytest.fail("must not try HTTP"))
+    with pytest.raises(SystemExit) as raised:
+        main([])
+    assert raised.value.code == 2
