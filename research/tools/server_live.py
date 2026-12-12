@@ -12,7 +12,8 @@ real timings, FastMCP's in-memory client as in the tests), with three things cha
   only with one confirmed single-field body (fan: 25/50/75/100), and only while that
   switch has had fewer than 40 PATCHes in total (counted in <out>/counts.json, shared
   with confirm_test.mjs);
-- the websocket may only sign in and subscribe to those two switches.
+- the server opens no websocket; any attempt to open one is refused and logged
+  (``ws-refused``), so the log shows that none was opened.
 
 usage (from the repo root):
   uv run python research/tools/server_live.py <outDir> L:<id>=<name> F:<id>=<name> '<json calls>'
@@ -23,6 +24,7 @@ REST records are read directly (GET only) and logged with the tool's result and 
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import os
 import shutil
@@ -37,7 +39,6 @@ from fastmcp import Client
 
 from leviton_mcp.config import Settings
 from leviton_mcp.leviton import connect
-from leviton_mcp.leviton.live import LIVE_URL, open_websocket
 from leviton_mcp.server import build_server
 
 MAX_PER_DEVICE = 40
@@ -142,44 +143,19 @@ class GuardTransport(httpx2.AsyncBaseTransport):
         return httpx2.Response(response.status_code, headers=headers, content=raw, request=request)
 
 
-class GuardSocket:
-    def __init__(self, socket: Any, harness: Harness) -> None:
-        self.socket, self.h, self.signed_in = socket, harness, False
-        self.allowed = {int(i) for i in harness.devices}
+def refuse_websockets(harness: Harness) -> None:
+    """Make every way the websocket library opens a client connection fail and log."""
 
-    async def send(self, message: str) -> None:
-        parsed = json.loads(message)
-        if not self.signed_in:
-            if set(parsed) != {"token"}:
-                raise RuntimeError("first live message is not the sign-in")
-            self.signed_in = True
-            self.h.log(kind="ws-send", what="sign-in")
-        else:
-            sub = parsed.get("subscription") or {}
-            if (
-                parsed.get("type") != "subscribe"
-                or sub.get("modelName") != "IotSwitch"
-                or sub.get("modelId") not in self.allowed
-            ):
-                self.h.log(kind="ws-refused")
-                raise RuntimeError("live message refused")
-            self.h.log(kind="ws-send", what="subscribe", id=sub["modelId"])
-            self.h.events.append({"ws": "subscribe", "id": sub["modelId"], "at": time.time()})
-        await self.socket.send(message)
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        harness.log(kind="ws-refused")
+        print("   WEBSOCKET REFUSED")
+        raise RuntimeError("the server must not open a websocket")
 
-    async def recv(self) -> str | bytes:
-        raw = await self.socket.recv()
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            parsed = {"nonJson": str(raw)[:300]}
-        self.h.log(kind="ws-recv", m=parsed)
-        self.h.events.append({"ws": "recv", "at": time.time(), "m": parsed})
-        return raw
-
-    async def close(self) -> None:
-        self.h.events.append({"ws": "close", "at": time.time()})
-        await self.socket.close()
+    for name in ("websockets", "websockets.asyncio.client", "websockets.sync.client"):
+        module = importlib.import_module(name)
+        for function in ("connect", "unix_connect"):
+            if hasattr(module, function):
+                setattr(module, function, refuse)
 
 
 def refuse_op(reference: str, token: str | None = None) -> str:
@@ -213,18 +189,13 @@ async def main(out: Path, specs: list[str], calls: list[list[Any]]) -> None:
     shutil.copyfile(real_token, settings.token_path)
     os.chmod(settings.token_path, 0o600)
     token = json.loads(settings.token_path.read_text())["id"]
-
-    async def opener(url: str) -> GuardSocket:
-        if url != LIVE_URL:
-            raise RuntimeError("unexpected live URL")
-        return GuardSocket(await open_websocket(url), harness)
+    refuse_websockets(harness)
 
     brand = connect(
         settings,
         transport=GuardTransport(harness),
         env={},
         op_reader=refuse_op,
-        socket_opener=opener,
     )
     server = build_server(brand, settings)
     pick = ("power", "brightness", "lastUpdated", "rssi")
@@ -240,7 +211,6 @@ async def main(out: Path, specs: list[str], calls: list[list[Any]]) -> None:
                 result = await client.call_tool(tool, arguments, raise_on_error=False)
                 took = time.time() - started
                 events = list(harness.events)
-                await asyncio.sleep(3)  # let late device messages land before reading back
                 after = {i: await read_raw(raw, token, i) for i in devices}
                 payload = result.content[0].text if result.is_error else result.structured_content
                 patches = [
@@ -254,16 +224,6 @@ async def main(out: Path, specs: list[str], calls: list[list[Any]]) -> None:
                     for e in events
                     if e.get("method") == "PATCH"
                 ]
-                notes = [
-                    {
-                        "at": round(e["at"] - started, 2),
-                        "id": e["m"]["notification"].get("modelId"),
-                        "echo": "client_id" in (e["m"]["notification"].get("data") or {}),
-                        "keys": sorted((e["m"]["notification"].get("data") or {}).keys()),
-                    }
-                    for e in events
-                    if e.get("ws") == "recv" and e["m"].get("type") == "notification"
-                ]
                 harness.log(
                     kind="call",
                     tool=tool,
@@ -272,7 +232,6 @@ async def main(out: Path, specs: list[str], calls: list[list[Any]]) -> None:
                     is_error=result.is_error,
                     result=payload,
                     patches=patches,
-                    notifications=notes,
                     before={i: {k: r.get(k) for k in pick} for i, r in before.items()},
                     after={i: {k: r.get(k) for k in pick} for i, r in after.items()},
                     events=events,
@@ -280,7 +239,6 @@ async def main(out: Path, specs: list[str], calls: list[list[Any]]) -> None:
                 print(f"== {tool} {json.dumps(arguments)}  {took:.2f}s  error={result.is_error}")
                 print("   result:", json.dumps(payload)[:1500])
                 print("   patches:", json.dumps(patches))
-                print("   ws:", json.dumps(notes))
                 for i in devices:
                     b, a = before[i], after[i]
                     print(
