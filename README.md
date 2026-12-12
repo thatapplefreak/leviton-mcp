@@ -1,16 +1,21 @@
 # leviton-mcp
 
-An [MCP](https://modelcontextprotocol.io) server that lets an AI assistant answer
-questions about one home through the My Leviton cloud: which lights, fans and
-appliances there are and in which room, what is on, how much electricity the home,
-a panel or a circuit has used and what it cost, and how much the home is drawing
-now. Built on [FastMCP](https://gofastmcp.com), like its sibling `subaru-mcp`.
+An [MCP](https://modelcontextprotocol.io) server that lets an AI assistant control
+the lights, fans and appliances of one home and answer questions about it, through
+the My Leviton cloud: which devices there are and in which room, what is on, how
+much electricity the home, a panel or a circuit has used and what it cost, and how
+much the home is drawing now. Built on [FastMCP](https://gofastmcp.com), like its
+sibling `subaru-mcp`.
 
-- **Reads only, for now.** No tool can change a device, a circuit or a panel.
+- **Commands for lights, fans and appliances.** Turn on and off, set a light's
+  brightness, set a fan's speed. No tool can switch a circuit or touch a panel.
+- **Never run against a real device.** This server has never sent a command to a
+  real device. See [Live checks](#live-checks-not-yet-run) before relying on it.
 - **Brand-neutral tools.** Tools talk about lights, fans, rooms, panels and
   circuits. All Leviton code sits behind one internal interface.
 - **Only confirmed requests.** The server can send only the requests that were
-  checked against the real service: one login POST and a fixed list of GETs.
+  checked against the real service: one login POST, a fixed list of GETs, and one
+  write, a PATCH of one switch with exactly one of three bodies.
 - **Never open to the internet without sign-in.** Over HTTP, one GitHub account
   is allowed and nothing else.
 
@@ -21,12 +26,14 @@ now. Built on [FastMCP](https://gofastmcp.com), like its sibling `subaru-mcp`.
 
 ## Status
 
-Build step 1 of 4: **reads**. Commands for lights, fans and appliances, the
-always-on connection (history and occupancy) and circuit switching come later.
+Build step 2 of 4: **commands** for lights, fans and appliances, on top of step 1's
+reads. The always-on connection (history and occupancy) and circuit switching come
+later.
 
 | | |
 |---|---|
 | Run live | Every read tool, over stdio, against one real account. |
+| Never run live | Every command, and `set_device_kind`. **No command has been sent to a real device by this server.** They were built and tested against made-up data only, using request formats that were confirmed separately during research. The [live checks](#live-checks-not-yet-run) below must be run, on a device the owner names, before these commands are relied on. |
 | Not yet | HTTP mode against real clients. Two-factor sign-in (the server stops with an error). |
 
 An account with more than one home is refused: no tool takes or returns a brand ID.
@@ -77,7 +84,9 @@ again by itself when Leviton rejects it.
   `TWO_FACTOR_REQUIRED` and sends no code. A separate interactive sign-in step is
   planned but not built.
 - A rate limit stops sign-in for 15 minutes. So does a fresh token that Leviton
-  rejects straight after signing in (`AUTH_FAILURE`).
+  rejects straight after signing in (`AUTH_FAILURE`): the fresh token is kept, so
+  the requests it works for go on working, and a request it is rejected for fails
+  on its own, without signing in again, until the 15 minutes are over.
 
 The home's ID, time zone and electricity rate are read once per process: restart
 the server after changing the rate in the My Leviton app.
@@ -153,21 +162,64 @@ Steps:
 
 ## Tools
 
-All five are reads, annotated read-only. Room, panel and circuit names must match
-the lists exactly, case ignored. On a mismatch the error lists the real names and
-nothing is substituted.
+Five tools read (annotated read-only) and five change things. Device, room, panel
+and circuit names must match the lists exactly, case ignored. On a mismatch the
+error lists the real names and nothing is substituted.
 
 | Tool | |
 |---|---|
 | `list_devices` | Every device with its room, kind, kind source, online flag and state: on/off, brightness (dimmers that are on), speed (fans that are on). Optional `room` and `kind` filters. Also returns the room names and any kind override that matches no device. |
 | `what_is_on` | Only the devices that are on, in the home or one `room`, and how many devices are offline. |
 | `list_panels` | The panels and their circuits by position, and which circuits are metered. |
-| `usage` | kWh and cost for the whole home, one `panel` or one metered `circuit`, in a `view`: `day` (today by hour, up to now), `7_days`, `30_days` (the days before today), `12_months` (up to 12 months by month, ending with this month; whether that is the calendar year or the 12 months ending this month is not confirmed yet). Cost uses the rate saved in the My Leviton app; without one there are no cost figures. |
+| `usage` | kWh and cost for the whole home, one `panel` or one metered `circuit`, in a `view`: `day` (today by hour, up to now), `7_days`, `30_days` (the days before today), `12_months` (up to 12 months by month, ending with this month; whether that is the calendar year or the 12 months ending this month is not confirmed yet). Cost uses the rate saved in the My Leviton app; without one there are no cost figures. The result says what it covers at the top level: `covers` (`whole_home`, `panel` or `circuit`), and `panel` and `circuit` names when they apply. |
 | `current_draw` | Watts now for the whole home (from the measurement where the supply enters the main panel) and each metered circuit, highest first; or one panel or circuit. Only as recent as each panel's last reported change. A two-pole circuit also shows each leg, and its total is marked unconfirmed. A circuit with no reported draw has no figure. |
+
+| `turn_on`, `turn_off` | Turn a target on or off. A fan comes on at its last speed. Turning on an open-flame appliance returns a flame warning. |
+| `set_brightness` | Set a `brightness` from 1 to 100 on a dimmable light or the lights of a target. A value outside a light's own range is set to the nearest allowed value, and the result says what was set. A light that is off is turned on. Lights that cannot dim are skipped (refused when named). |
+| `set_speed` | Set a fan, or the fans of a target, to `low`, `medium`, `high` or `max`. A fan that is off is turned on at that speed. |
+| `set_device_kind` | Set a device's kind override, or remove it with `no_override` (see [Kinds](#kinds)). |
 
 State is what the cloud last recorded. Circuits that are not metered have no
 figures, and the tools say so rather than estimate. Errors look like
 `[CODE] message`.
+
+### Commands
+
+A command's target is one of:
+
+| Inputs | Target |
+|---|---|
+| `device` | The one device with that name. |
+| `device` and `room` | The one device with that name in that room, to tell apart two devices with the same name. |
+| `kind` and `room` | Every device of that kind in that room. |
+| `kind` | Every device of that kind in the home. |
+
+`kind` is `light`, `fan`, `appliance` or `open_flame_appliance` (`set_brightness`
+takes only `light`, `set_speed` only `fan`). `appliance` includes open-flame
+appliances; `light` never includes an appliance. A target never mixes kinds, and
+there is no whole-home target without a kind.
+
+Every command reads the home fresh, refuses devices the cloud shows offline, sends
+each device its requests, then waits up to 5 seconds for the device's own message.
+Nothing is ever resent. Each device in the result has one outcome:
+
+| Outcome | |
+|---|---|
+| `confirmed` | The cloud accepted every request, and the device's own message arrived. |
+| `unconfirmed` | Sent, but the device did not confirm: `no_device_message`, `no_live_connection`, `no_answer_from_cloud` or `device_reported_different_state`. In testing the device's message was missing for about a third of commands that did work. |
+| `refused_offline` | The cloud shows the device offline; nothing was sent. |
+| `skipped` | The command does not apply to this device in a kind target (`cannot_dim`, `no_speeds`); nothing was sent. |
+| `failed` | The cloud refused a request (`cloud_refused` with the HTTP status, `rate_limited`, `sign_in_rejected`, or `turned_on_refused` when a brightness or speed was stored but turning on was refused). |
+| `not_sent` | An earlier device hit a rate limit, a rejected sign-in or no answer, so the rest were left alone. |
+
+Turning on an open-flame appliance adds `flame_warning` to the result, whatever the
+outcome, for the assistant to pass on. It never blocks the command, and turning one
+off gives none.
+
+A loose cap stops runaway loops: at most 30 commands in any minute, for the whole
+server, where a command on many devices counts once. The 31st is refused with
+`COMMAND_LIMIT`, sends nothing and says when the next can go. There is no daily cap
+and no cooldown, and a restart clears it.
 
 ## Kinds
 
@@ -210,21 +262,37 @@ so edits apply without a restart. Overridden devices report
 `kind_source: override`, and `list_devices` lists names that match no device. A
 file that is not valid JSON, has the wrong version, names an unknown kind, repeats
 a name (also differing only in case), or is readable by others is refused with
-`CONFIG_INVALID`. No tool changes this file yet.
+`CONFIG_INVALID`.
+
+`set_device_kind` changes the file for one device name, or removes its entry with
+`no_override` (also for an entry that matches no device any more). It keeps every
+other entry, rewrites the file sorted by name, and refuses to touch a file that does
+not load, so hand edits are never overwritten. The file stays hand-editable; only
+its formatting is not kept.
 
 ## Safety properties
 
-- No PATCH, PUT or DELETE can be sent: the HTTP client refuses any request that is
-  not on its confirmed list before it reaches the network. Panels are never put
-  into live mode.
+- The HTTP client refuses any request that is not on its confirmed list before it
+  reaches the network. Its one write is a PATCH of one switch (`/IotSwitches/<number>`,
+  no query) with exactly one of `{"power": "ON"}`, `{"power": "OFF"}` or
+  `{"brightness": n}` with n a whole number from 1 to 100. Nothing can reach a panel,
+  breaker or circuit, and panels are never put into live mode. No PUT, no DELETE.
+- The live connection (the websocket that carries each device's own message) is
+  opened only while a command runs and closed when it ends. It may send only the
+  sign-in and subscriptions to switches; anything else is refused before it is sent.
+- Nothing is resent: no request goes twice to a device, and no command is repeated
+  by the server. Commands are limited by the cap above.
 - Tool results are built from brand-neutral fields only, and a scrubber drops
   identifier keys (IDs, serials, MAC and IP addresses, addresses, coordinates,
   tokens) at any depth as a backstop.
 - The password, email, token (also in energy request URLs) and GitHub client
-  secret are scrubbed from every log line and result. The HTTP library's loggers
-  are held at WARNING because they log full URLs.
+  secret are scrubbed from every log line and result. The HTTP and websocket
+  libraries' loggers are held at WARNING: they log full URLs and frames, and the
+  live connection's sign-in frame holds the token and the email.
 - Library exception text is never forwarded. Clients get a fixed message per code.
-- Each tool call and its outcome is logged without arguments.
+- Each tool call and its outcome is logged without arguments. A command's outcome
+  line adds how many devices had each outcome and whether the live connection
+  opened, never names.
 - Every file the server writes is mode `0600` in a `0700` directory, written
   atomically. A state file others can read is refused.
 
@@ -238,11 +306,38 @@ uv run ruff check . && uv run ruff format --check .
 ```
 
 Tests drive the real MCP tools through FastMCP's in-memory client, with My
-Leviton's HTTP replaced by canned, invented replies. The canned transport records
-any request outside the confirmed list, and the test fails at teardown even when the
-server turned that request into an error result. Never put a real device,
+Leviton's HTTP replaced by canned, invented replies and the live connection by a
+fake linked to them. Both record any request or message outside the confirmed list,
+and the test fails at teardown even when the server turned it into an error result. Never put a real device,
 room, panel or circuit name, an ID, a reading, a login or a token in an issue, a
 pull request or a test.
+
+## Live checks (not yet run)
+
+None of these has been run. Each is a write to a real device, so each waits until
+the owner names the device and the time. Suggested: one dimmer, one on/off switch
+and one fan controller, not an open-flame appliance unless the owner chooses to.
+Results go in `research/API.md`, without home data. The full list, with what each
+check decides, is in the step 2 spec (issue #3).
+
+1. **The device's own message.** About ten times per command on each device: does a
+   message without `client_id` arrive within 5 seconds, and how often? Does the
+   cloud's echo always carry `client_id`, and the device's report never?
+2. **A brightness to a dimmer that is off.** Does it come on, stay off with the value
+   stored, or ignore it? Then power on: does it come on at that brightness without a
+   flash at the old one?
+3. **A speed to a fan controller that is off.** The same questions.
+4. **Brightness at the ends of a dimmer's range.** Does it respond sensibly?
+5. **A request matching the current state** (on to a device already on): accepted,
+   and does the device send its own message?
+6. **A press of the wall control** while subscribed: can its message be told apart
+   from the device's report after a command?
+7. **How current the online flag is** after a device loses power, and after it is back.
+8. **Subscription timing:** without the 1-second pause, is the device's report missed?
+9. **Several commands in quick succession:** any rate limit or refusal?
+10. **The websocket sign-in with a token this server obtained**, and what a rejected
+    token looks like there.
+11. **The PATCH with an invalid token:** 401, and nothing changes?
 
 ## API notes
 
