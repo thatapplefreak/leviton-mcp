@@ -29,7 +29,7 @@ A device that controls something other than lighting or a ceiling fan, such as a
 _Avoid_: other, misc, switch
 
 **Open-flame appliance**:
-An appliance that lights a flame when it is turned on, such as a gas fireplace. It is controlled like any other appliance.
+An appliance that lights a flame when it is turned on, such as a gas fireplace. It is controlled like any other appliance, and "the appliances" includes it.
 _Avoid_: dangerous device, protected device, fireplace (as the general term)
 
 **Flame warning**:

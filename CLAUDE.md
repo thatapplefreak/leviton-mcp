@@ -29,6 +29,7 @@ Not in scope: rules that run on their own inside the server, Leviton scenes and 
 
 - A device's kind comes from the icon chosen in the My Leviton app. A kind override, kept on the host, can correct it, and assistants can change it through a tool.
 - A command targets one named device, one kind in a room, or one kind across the home. A target never mixes kinds.
+- A target of appliances includes open-flame appliances; a target of lights never includes an appliance (owner, 2026-12-11).
 - Names must match the server's list exactly (case ignored). On a mismatch, change nothing and return the real names. Never pick a substitute.
 - Commands are always available: there is no enable setting. A loose cap stops runaway loops only; a group command counts once.
 - Brightness outside a light's range goes to the nearest allowed value, and the result says what was set. Setting a brightness turns the light on.
@@ -65,7 +66,7 @@ Not in scope: rules that run on their own inside the server, Leviton scenes and 
 
 ## Open items
 
-- A more reliable confirmation signal: the device's own message seems to arrive only when its signal-strength reading changes, so "unconfirmed" may be common. Research this before building commands.
+- A more reliable confirmation signal: the device's own message seems to arrive only when its signal-strength reading changes, so "unconfirmed" may be common. This research needs live writes. On 2026-12-11 the owner chose no live tests for now, so step 2 is built against made-up data using only confirmed request formats, and the research and the live checks of commands wait until the owner names a device and a time.
 - Public address: the funnel as documented serves only `subaru-mcp`. This server needs its own port or path, and its own GitHub OAuth app, which the owner creates.
 - How accurate the stored draw readings are has not been checked.
 - A separate, limited My Leviton account for the server: revisit after testing one against the real service.
