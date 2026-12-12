@@ -26,18 +26,21 @@ from leviton_mcp.brand import (
     DeviceOutcome,
     Home,
     Instruction,
+    LiveFeed,
     Outcome,
     Panel,
     Panels,
     Record,
-    Speed,
     Usage,
     UsageRow,
     View,
 )
 from leviton_mcp.errors import HomeError
+from leviton_mcp.journal import CommandJournal, JournalEntry
 from leviton_mcp.leviton.client import LevitonHttp, NotSent, Reply
 from leviton_mcp.leviton.icons import kind_for
+from leviton_mcp.leviton.levels import SPEED_LEVEL, speed_of
+from leviton_mcp.leviton.live import SocketOpener, open_feed, open_websocket
 from leviton_mcp.leviton.session import RETRY_PAUSE, MyLevitonSession
 from leviton_mcp.times import Clock
 
@@ -48,9 +51,6 @@ FAN_SPEED_MODELS = frozenset({"D24SF"})  # the only fan-speed controller seen
 PLACEHOLDER_MODEL_PREFIX = "NONE-"  # ordinary breakers, listed without readings
 WHOLE_HOME_USAGE_TYPE = "GRID_POWER"
 
-# Speed levels confirmed live: 25, 50, 75 and 100. In-between levels go to the nearest.
-_SPEED_LEVELS: tuple[tuple[int, Speed], ...] = ((25, "low"), (50, "medium"), (75, "high"))
-SPEED_LEVEL: dict[Speed, int] = {"low": 25, "medium": 50, "high": 75, "max": 100}
 _POWER_ON = {"power": "ON"}
 
 
@@ -60,6 +60,13 @@ class Timings:
 
     request: float = 10.0  # one command request, and getting its token
     retry_pause: float = RETRY_PAUSE  # before a read with a passing server error is resent
+    # The live connection (only the recorder opens it).
+    open: float = 15.0  # TCP, TLS and the upgrade
+    ready: float = 15.0  # from opening to the "ready" status
+    silence: float = 90.0  # nothing received for this long: the connection is dead
+    close: float = 2.0  # the close handshake, then the socket is dropped
+    token_check: float = 60.0  # how often the session's token is compared
+    token_check_limit: float = 60.0  # one token check (it may sign in)
 
 
 @dataclass
@@ -132,13 +139,6 @@ def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def _speed(level: int) -> tuple[Speed, bool]:
-    for top, speed in _SPEED_LEVELS:
-        if level <= top + 12:  # 25..37 low, 38..62 medium, 63..87 high
-            return speed, level == top
-    return "max", level == 100
-
-
 def _device(record: dict[str, Any], rooms: Mapping[Any, str]) -> Device:
     fan_controller = record.get("model") in FAN_SPEED_MODELS
     if fan_controller:
@@ -156,7 +156,7 @@ def _device(record: dict[str, Any], rooms: Mapping[Any, str]) -> Device:
         low, high = _int(record.get("minLevel")), _int(record.get("maxLevel"))
         brightness_range = (low, high) if low is not None and high is not None else None
     elif control == "fan_speeds" and level is not None:
-        speed, speed_exact = _speed(level)
+        speed, speed_exact = speed_of(level)
     return Device(
         key=str(record.get("id")),
         name=_text(record.get("name")) or "Unnamed device",
@@ -170,6 +170,7 @@ def _device(record: dict[str, Any], rooms: Mapping[Any, str]) -> Device:
         brightness_range=brightness_range,
         speed=speed,
         speed_exact=speed_exact,
+        occupied=occupied if isinstance(occupied := record.get("motionOccupied"), bool) else None,
     )
 
 
@@ -281,7 +282,7 @@ def _answer(body: Any, device: Device) -> tuple[bool | None, Record | None]:
         return on, None
     if device.control == "dimmer":
         return on, Record(on, brightness=int(level))
-    speed, exact = _speed(int(level))
+    speed, exact = speed_of(int(level))
     return on, Record(on, speed=speed, speed_exact=exact)
 
 
@@ -313,12 +314,17 @@ class MyLeviton:
         clock: Clock,
         *,
         timings: Timings | None = None,
+        journal: CommandJournal | None = None,
+        opener: SocketOpener = open_websocket,
     ) -> None:
         self._session = session
         self._http = http
         self._clock = clock
         self._timings = timings or Timings()
         self._residence: _Residence | None = None
+        self._journal = journal
+        self._opener = opener
+        self._matched: set[JournalEntry] = set()  # journal entries a change already used
 
     async def close(self) -> None:
         await self._http.close()
@@ -369,7 +375,18 @@ class MyLeviton:
         names = list(dict.fromkeys(rooms.values()))
         if any(d.room == NO_ROOM for d in devices) and NO_ROOM not in names:
             names.append(NO_ROOM)
-        return Home(rooms=tuple(names), devices=devices)
+        return Home(rooms=tuple(names), devices=devices, time_zone=home.time_zone)
+
+    async def open_live_feed(self, devices: Sequence[Device]) -> LiveFeed:
+        return await open_feed(
+            self._opener,
+            self._session,
+            self._journal,
+            self._matched,
+            self._clock,
+            self._timings,
+            devices,
+        )
 
     async def read_panels(self) -> Panels:
         home = await self._home()
@@ -560,6 +577,11 @@ class MyLeviton:
             _LOGGER.error("A command request was not sent: %s", exc.code)
             return _Unsent("not_sendable")
         first_request()
+        if self._journal is not None:  # never raises: a command goes on regardless
+            if "power" in body:
+                self._journal.append(switch_id, power=body["power"] == "ON")
+            else:
+                self._journal.append(switch_id, brightness=body["brightness"])
         try:
             async with asyncio.timeout(limit):
                 reply = await self._session.send_command(switch_id, body, token, limit)

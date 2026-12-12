@@ -208,6 +208,13 @@ class MyLevitonSession:
             and self._clock() < self._blocked_until
         )
 
+    async def live_sign_in(self) -> tuple[str, Mapping[str, Any]]:
+        """The current token and the whole login response it came with: the live
+        connection signs in with the response. Signs in only when the token is missing
+        or due, as any read would."""
+        token = await self._current()
+        return token.value, token.response
+
     async def command_token(self) -> str:
         """The token for one command request, obtained as its own step: it may sign in,
         as any call may, so a failure here means the request was never sent."""

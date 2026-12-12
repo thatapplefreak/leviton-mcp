@@ -87,5 +87,24 @@ class Settings:
         return self.state_dir / "oauth"
 
     @property
+    def history_path(self) -> Path:
+        """The recorded changes and monitoring windows."""
+        return self.state_dir / "history.jsonl"
+
+    @property
+    def monitoring_status_path(self) -> Path:
+        return self.state_dir / "monitoring-status.json"
+
+    @property
+    def recorder_lock_path(self) -> Path:
+        """Held by the one process that records the history."""
+        return self.state_dir / "recorder.lock"
+
+    @property
+    def command_journal_path(self) -> Path:
+        """Command requests any process of this server sent in the last minutes."""
+        return self.state_dir / "sent-commands.jsonl"
+
+    @property
     def default_env_file(self) -> Path:
         return self.config_dir / "secrets.env"

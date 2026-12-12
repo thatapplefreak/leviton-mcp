@@ -8,8 +8,9 @@ results sit above this interface, in the tool surface.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal, Protocol
 
 Kind = Literal["light", "fan", "appliance", "open_flame_appliance"]
@@ -34,6 +35,8 @@ class Device:
     brightness_range: tuple[int, int] | None = None  # dimmers only
     speed: Speed | None = None  # fan-speed controllers only
     speed_exact: bool = True  # False when the stored level lay between two speeds
+    # True or False for a device that reports occupancy; None for one that does not.
+    occupied: bool | None = None
 
     def record(self) -> Record:
         """The device's state as the cloud recorded it."""
@@ -44,6 +47,7 @@ class Device:
 class Home:
     rooms: tuple[str, ...]
     devices: tuple[Device, ...]
+    time_zone: str = "UTC"  # the home's IANA zone
 
 
 @dataclass(frozen=True)
@@ -155,8 +159,94 @@ class CommandReport:
     stopped_by: str | None = None
 
 
+# Why a live feed, and so a monitoring window, ended.
+EndReason = Literal[
+    "connection_lost",
+    "silent",
+    "sign_in_withdrawn",
+    "token_renewed",
+    "missed_change",
+    "refused_message",
+    "history_not_writable",
+    "server_stopped",
+    "stopped_unexpectedly",
+]
+# Where an observed change came from, as far as the brand's messages show.
+Source = Literal["this_server", "cloud_client", "no_cloud_client"]
+
+
+@dataclass(frozen=True)
+class Alive:
+    """A message arrived on the live feed (any message: it proves the feed alive)."""
+
+    at: datetime
+
+
+@dataclass(frozen=True)
+class Observation:
+    """A message about one device on the live feed, with only what it showed.
+
+    It proves the feed alive too. ``source`` says where the change came from:
+    ``this_server`` when it matches a command request this server sent moments before,
+    ``cloud_client`` when another cloud client asked for it, ``no_cloud_client`` when
+    it came without a cloud client.
+    """
+
+    at: datetime
+    key: str
+    source: Source
+    on: bool | None = None
+    brightness: int | None = None  # dimmers only
+    speed: Speed | None = None  # fan-speed controllers only
+    speed_exact: bool = True
+    occupied: bool | None = None
+
+
+class LiveFeedEnded(Exception):  # noqa: N818 (an ending, not an error)
+    """The live feed ended, and why."""
+
+    def __init__(self, reason: EndReason) -> None:
+        super().__init__(reason)
+        self.reason: EndReason = reason
+
+
+class LiveFeedRefused(Exception):  # noqa: N818
+    """The cloud refused the live feed's sign-in."""
+
+
+class LiveFeedUnavailable(Exception):  # noqa: N818
+    """The live feed could not be opened: a time limit, or a close before it was ready."""
+
+
+class LiveFeed(Protocol):
+    """One open live connection, subscribed to the devices it was opened for."""
+
+    devices_not_monitored: int  # devices that cannot be subscribed
+
+    @property
+    def open(self) -> bool:
+        """False once the feed has ended."""
+        ...
+
+    def __aiter__(self) -> AsyncIterator[Alive | Observation]:
+        """Every message in arrival order; ends by raising ``LiveFeedEnded``."""
+        ...
+
+    def pending(self) -> list[Alive | Observation]:
+        """The messages that have arrived and not been taken yet, taken now."""
+        ...
+
+    async def subscribe(self, devices: Sequence[Device]) -> None:
+        """Also watch these devices (added since the feed opened)."""
+        ...
+
+    async def close(self) -> None:
+        """Close the connection, within a short limit. Safe to call more than once."""
+        ...
+
+
 class Brand(Protocol):
-    """A brand's cloud: reads, and one command operation."""
+    """A brand's cloud: reads, one command operation, and the live feed."""
 
     async def read_home(self) -> Home:
         """The rooms and the devices, read fresh."""
@@ -177,13 +267,21 @@ class Brand(Protocol):
     ) -> CommandReport:
         """Send each device its instruction, in this order, and return as soon as the
         cloud has answered the last request (or it has failed). Never resends, and
-        waits for nothing else.
+        waits for nothing else. Each request is noted in the command journal just
+        before it is handed to the network; a journal that cannot be written changes
+        nothing here.
 
         *before_first_request* is called once, just before the first request is handed
         to the network (the command cap counts the command then). Devices refused
         offline or skipped are never passed in. Raises ``HomeError`` only before anything
         is sent; from then on every failure is an outcome.
         """
+        ...
+
+    async def open_live_feed(self, devices: Sequence[Device]) -> LiveFeed:
+        """Open the live connection, sign in and subscribe to *devices*. Only the
+        recording process calls this. Raises ``LiveFeedRefused`` or
+        ``LiveFeedUnavailable``."""
         ...
 
     async def close(self) -> None:
