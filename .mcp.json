@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "leviton": {
+      "command": "uv",
+      "args": ["run", "leviton-mcp"]
+    }
+  }
+}

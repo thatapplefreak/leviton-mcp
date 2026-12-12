@@ -1,0 +1,28 @@
+# systemd user unit. Install it as a symlink, so edits here take effect without copying:
+#   systemctl --user link ~/code/leviton-mcp/deploy/leviton-mcp.service
+#   systemctl --user enable --now leviton-mcp
+# After editing this file:   systemctl --user daemon-reload && systemctl --user restart leviton-mcp
+# After changing the code:   systemctl --user restart leviton-mcp
+# Logs: journalctl --user -u leviton-mcp -f
+[Unit]
+Description=leviton-mcp: MCP server for the home (HTTP on loopback, GitHub sign-in)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/code/leviton-mcp
+# Non-secret settings: public URL, port, the allowed GitHub account.
+EnvironmentFile=%h/.config/leviton-mcp/server.env
+# `op` must be on PATH: secrets are 1Password references resolved at start.
+Environment=PATH=/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/code/leviton-mcp/.venv/bin/leviton-mcp --transport http
+Restart=on-failure
+RestartSec=15
+# Exit status 2 means "refused to start unprotected or misconfigured". Restarting
+# would not fix that, and each start asks 1Password for the secrets again.
+RestartPreventExitStatus=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
