@@ -8,7 +8,7 @@ results sit above this interface, in the tool surface.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -88,8 +88,8 @@ class Usage:
 
 
 @dataclass(frozen=True)
-class Change:
-    """What one device is to be given by a command.
+class Instruction:
+    """What one device is told to do by a command.
 
     ``power_on`` and ``power_off`` take no value. ``brightness`` takes a value already
     kept within the light's range, and ``speed`` a speed. ``then_turn_on`` asks for the
@@ -110,14 +110,16 @@ class DeviceOutcome:
     outcome: Outcome
     reason: str | None = None
     http_status: int | None = None  # the cloud's answer, for a failure
-    turn_on_sent: bool = False  # a request to turn the device on was sent
-    reached_cloud: bool = False  # at least one request was sent
+    turn_on_sent: bool = False  # a request to turn the device on was handed to the network
+    reached_cloud: bool = False  # at least one request was handed to the network
 
 
 @dataclass(frozen=True)
 class CommandReport:
     outcomes: tuple[DeviceOutcome, ...]  # one per device, in the order given
     live_connection: bool  # whether the live connection opened
+    # Why the devices marked not_sent were left alone, when any were.
+    stopped_by: str | None = None
 
 
 class Brand(Protocol):
@@ -135,12 +137,19 @@ class Brand(Protocol):
         """Usage for one view: whole home, each panel, each metered circuit."""
         ...
 
-    async def run_command(self, changes: Sequence[tuple[Device, Change]]) -> CommandReport:
-        """Send each device its change, in this order, and wait a few seconds for each
-        device's own message. Never resends.
+    async def run_command(
+        self,
+        instructions: Sequence[tuple[Device, Instruction]],
+        before_first_request: Callable[[], None],
+    ) -> CommandReport:
+        """Send each device its instruction, in this order, and wait a few seconds for
+        each device's own message. Never resends.
 
-        Devices refused offline or skipped are never passed in. Raises ``HomeError``
-        only before anything is sent; from then on every failure is an outcome.
+        *before_first_request* is called once, just before the first request is handed
+        to the network (the command cap counts the command then). Devices refused
+        offline or skipped are never passed in. Raises ``HomeError`` only before anything
+        is sent; from then on every failure is an outcome. Whatever happens, including
+        cancellation, the live connection is closed before this returns.
         """
         ...
 

@@ -9,11 +9,13 @@ import socket
 import pytest
 from fastmcp import Client
 
-from leviton_mcp.errors import HomeError
+from leviton_mcp.brand import Instruction
+from leviton_mcp.leviton import connect
+from leviton_mcp.leviton.adapter import Timings
 from leviton_mcp.leviton.live import LIVE_URL, LiveConnection, open_websocket
 
-from .cloud import FakeCloud, login_response
-from .conftest import data, error
+from .cloud import HANG, FakeCloud, login_response
+from .conftest import data, error, no_op
 from .live import FakeLive
 
 READS = [
@@ -91,6 +93,7 @@ async def test_without_the_fake_it_fails_rather_than_connecting(
 class RecordingSocket:
     def __init__(self) -> None:
         self.sent: list[str] = []
+        self.closed = False
 
     async def send(self, message: str) -> None:
         self.sent.append(message)
@@ -104,7 +107,7 @@ class RecordingSocket:
         return ""
 
     async def close(self) -> None:
-        pass
+        self.closed = True
 
 
 @pytest.mark.parametrize("switch_id", ["201", True, 20.1, None])
@@ -115,10 +118,10 @@ async def test_the_guard_refuses_any_other_subscription_before_it_is_sent(switch
         return recording
 
     connection = LiveConnection(opener, login_response())
-    with pytest.raises(HomeError) as raised:
-        await connection.open_and_watch([switch_id], ready_timeout=1, settle=0)
-    assert raised.value.code == "INTERNAL"
+    # Refused before it is sent; the command carries on without the connection.
+    assert await connection.open_and_watch([switch_id], ready_timeout=1, settle=0) is False
     assert [json.loads(m) for m in recording.sent] == [{"token": login_response()}]
+    assert recording.closed
 
 
 async def test_the_guard_passes_the_sign_in_and_a_switch_subscription():
@@ -186,3 +189,64 @@ async def test_the_fake_records_another_address(settings):
     assert cloud.problems == [
         "live connection: a connection to wss://my.leviton.com/socket/websocket"
     ]
+
+
+# --- cancellation ----------------------------------------------------------------------
+
+SWITCH_OFF = ("PATCH", "/api/IotSwitches/201", {"power": "OFF"})
+
+
+@pytest.fixture
+async def slow_brand(settings, cloud, live, clock, env):
+    """The real brand over the fakes, with the real (long) timings, so that each stage of a
+    command lasts long enough to be cancelled in."""
+    brand = connect(
+        settings,
+        transport=cloud.transport(),
+        clock=clock,
+        env=env,
+        op_reader=no_op,
+        socket_opener=live.open,
+        timings=Timings(),
+    )
+    yield brand
+    await brand.close()
+
+
+def readers_running() -> list:
+    return [
+        t
+        for t in asyncio.all_tasks()
+        if not t.done() and t.get_coro().__qualname__ == "LiveConnection._read"
+    ]
+
+
+@pytest.mark.parametrize("stage", ["opening", "settling", "sending", "waiting"])
+async def test_cancelling_a_command_closes_the_live_connection(cloud, live, slow_brand, stage):
+    """A client may cancel a tool call at any moment: the connection must not stay open,
+    signed in, with its reader running."""
+    if stage == "opening":
+        live.never_ready = True
+        reached = ("ws", "sign-in")
+    elif stage == "settling":
+        reached = ("ws", "subscribe", 201)
+    elif stage == "sending":
+        cloud.patch_replies[201] = [HANG]
+        reached = SWITCH_OFF
+    else:
+        live.scripts[201] = "silent"
+        reached = SWITCH_OFF
+    home = await slow_brand.read_home()
+    lamp = next(d for d in home.devices if d.name == "Study Lamp")
+    task = asyncio.create_task(
+        slow_brand.run_command([(lamp, Instruction("power_off"))], lambda: None)
+    )
+    await asyncio.wait_for(cloud.timeline.reached(reached), 2)
+    if stage == "waiting":
+        await asyncio.sleep(0.1)  # the request has been answered; the wait has begun
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert [s.closed for s in live.sockets] == [True]
+    assert cloud.timeline[-1] == ("ws", "close")
+    assert readers_running() == []

@@ -7,9 +7,10 @@ checked for type before use; an answer this code does not understand is
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -17,12 +18,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from leviton_mcp import errors
 from leviton_mcp.brand import (
-    Change,
     Circuit,
     CommandReport,
     Device,
     DeviceOutcome,
     Home,
+    Instruction,
     Panel,
     Panels,
     Speed,
@@ -67,12 +68,13 @@ class _Sending:
 
     switch_id: str
     bodies: list[dict[str, Any]]
-    sent: dict[str, Any] = field(default_factory=dict)  # every field sent, merged
+    sent: dict[str, Any] = field(default_factory=dict)  # every field handed over, merged
     mark: int = 0
     deadline: float = 0.0
     outcome: DeviceOutcome | None = None  # decided without the device's message
     waiting: bool = False
-    turn_on_sent: bool = False
+    handed: bool = False  # a request was handed to the network
+    turn_on_sent: bool = False  # a turn-on request was handed to the network
     no_answer: bool = False
 
 
@@ -231,27 +233,29 @@ class _Residence:
     rate: float | None
 
 
-def _bodies(change: Change) -> list[dict[str, Any]]:
-    """The confirmed single-field requests for *change*, in the order to send them.
+def _bodies(order: Instruction) -> list[dict[str, Any]]:
+    """The confirmed single-field requests for *order*, in the order to send them.
 
     Brightness (or speed) goes before power, so that a light that was off does not
     come on at its old brightness first.
     """
-    if change.what == "power_on":
+    if order.what == "power_on":
         return [dict(_POWER_ON)]
-    if change.what == "power_off":
+    if order.what == "power_off":
         return [{"power": "OFF"}]
-    if change.what == "brightness" and change.brightness is not None:
-        first = {"brightness": change.brightness}
-    elif change.what == "speed" and change.speed is not None:
-        first = {"brightness": SPEED_LEVEL[change.speed]}
+    if order.what == "brightness" and order.brightness is not None:
+        first = {"brightness": order.brightness}
+    elif order.what == "speed" and order.speed is not None:
+        first = {"brightness": SPEED_LEVEL[order.speed]}
     else:
         raise HomeError(errors.INTERNAL, "Unexpected internal error. See the server log.")
-    return [first, dict(_POWER_ON)] if change.then_turn_on else [first]
+    return [first, dict(_POWER_ON)] if order.then_turn_on else [first]
 
 
 # A refusal that stops the rest of a command, and why.
 _STOPPING = {429: "rate_limited", 401: "sign_in_rejected"}
+# Errors from sending a request that leave unknown whether the cloud got it.
+_NO_ANSWER = (errors.TIMEOUT, errors.SERVICE_UNAVAILABLE)
 
 
 class MyLeviton:
@@ -401,54 +405,80 @@ class MyLeviton:
             circuits=circuits,
         )
 
-    async def run_command(self, changes: Sequence[tuple[Device, Change]]) -> CommandReport:
-        plans = [_Sending(device.key, _bodies(change)) for device, change in changes]
+    async def run_command(
+        self,
+        instructions: Sequence[tuple[Device, Instruction]],
+        before_first_request: Callable[[], None],
+    ) -> CommandReport:
+        plans = [_Sending(device.key, _bodies(order)) for device, order in instructions]
         if not all(p.switch_id.isascii() and p.switch_id.isdigit() for p in plans):
             raise _not_understood()  # switch IDs are numbers; checked before anything is sent
         timings = self._timings
-        live = LiveConnection(self._socket_opener, await self._session.login_response())
-        opened = await live.open_and_watch(
-            [int(p.switch_id) for p in plans], ready_timeout=timings.ready, settle=timings.settle
-        )
-        try:
-            stop: str | None = None
+        async with asyncio.timeout(timings.request):
+            login = await self._session.login_response()
+        live = LiveConnection(self._socket_opener, login)
+        counted = False
+
+        def first_request() -> None:
+            nonlocal counted
+            if not counted:
+                counted = True
+                before_first_request()
+
+        stop: str | None = None
+        try:  # the connection is closed on every way out, cancellation included
+            opened = await live.open_and_watch(
+                [int(p.switch_id) for p in plans],
+                ready_timeout=timings.ready,
+                settle=timings.settle,
+            )
             for plan in plans:
                 if stop is not None:
-                    plan.outcome = DeviceOutcome("not_sent", stop)
+                    plan.outcome = DeviceOutcome("not_sent")
                     continue
-                stop = await self._send_all(plan, live)
+                stop = await self._send_all(plan, live, first_request)
             await self._wait(plans, live)
         finally:
             await live.close()
-        return CommandReport(tuple(self._outcome(p, live, opened) for p in plans), opened)
+        outcomes = tuple(self._outcome(p, live, opened) for p in plans)
+        return CommandReport(outcomes, opened, stop)
 
-    async def _send_all(self, plan: _Sending, live: LiveConnection) -> str | None:
+    async def _send_all(
+        self, plan: _Sending, live: LiveConnection, first_request: Callable[[], None]
+    ) -> str | None:
         """Send one device its requests, one after the other, never twice. Returns why
-        the rest of the command must stop, if it must."""
+        the rest of the command must stop, if it must.
+
+        The token is obtained as its own step before each request, because it may need
+        a sign-in: a failure there means the request was never sent. Only a request
+        handed to the network counts as sent.
+        """
         plan.mark = live.mark()
+        limit = self._timings.request
         for index, body in enumerate(plan.bodies):
-            plan.sent.update(body)
-            plan.turn_on_sent = plan.turn_on_sent or body == _POWER_ON
             try:
-                reply = await self._session.send_command(
-                    plan.switch_id, body, self._timings.request
-                )
-            except HomeError as exc:
-                if exc.code not in (errors.TIMEOUT, errors.SERVICE_UNAVAILABLE):
-                    # Refused before it left (the session could not give a token): the
-                    # earlier requests must still be reported, so this is an outcome too.
-                    _LOGGER.warning("A command request could not be sent: %s", exc.code)
-                    if index == 0:
-                        plan.outcome = DeviceOutcome("not_sent", "not_sendable")
-                    else:
-                        plan.outcome = DeviceOutcome(
-                            "failed", "turned_on_refused", None, False, reached_cloud=True
-                        )
-                    return "not_sendable"
-                # Whether the cloud applied it is unknown, so the device may still report.
+                async with asyncio.timeout(limit):
+                    token = await self._session.command_token()
+            except (HomeError, TimeoutError) as exc:
+                code = exc.code if isinstance(exc, HomeError) else errors.TIMEOUT
+                _LOGGER.warning("A command request was not sent: no token (%s)", code)
+                return self._not_sent(plan, index, "sign_in_failed")
+            first_request()
+            try:
+                async with asyncio.timeout(limit):
+                    reply = await self._session.send_command(plan.switch_id, body, token, limit)
+            except (HomeError, TimeoutError) as exc:
+                if isinstance(exc, HomeError) and exc.code not in _NO_ANSWER:
+                    # Refused by this server before it reached the network.
+                    _LOGGER.error("A command request was not sent: %s", exc.code)
+                    return self._not_sent(plan, index, "not_sendable")
+                # Handed over, but whether the cloud applied it is unknown, so the device
+                # may still report.
+                self._handed(plan, body)
                 plan.no_answer = plan.waiting = True
                 plan.deadline = live.now() + self._timings.confirm
                 return "no_answer_from_cloud"
+            self._handed(plan, body)
             if reply.status != 200:
                 _LOGGER.warning("My Leviton refused a command request: HTTP %d", reply.status)
                 if index > 0:
@@ -462,6 +492,23 @@ class MyLeviton:
         plan.waiting = True
         plan.deadline = live.now() + self._timings.confirm
         return None
+
+    @staticmethod
+    def _handed(plan: _Sending, body: dict[str, Any]) -> None:
+        plan.handed = True
+        plan.sent.update(body)
+        plan.turn_on_sent = plan.turn_on_sent or body == _POWER_ON
+
+    @staticmethod
+    def _not_sent(plan: _Sending, index: int, reason: str) -> str:
+        """The device whose request at *index* could not be sent. Returns the stop."""
+        if index == 0:
+            plan.outcome = DeviceOutcome("not_sent", reason)
+        else:  # the brightness or speed went; the turn-on did not
+            plan.outcome = DeviceOutcome(
+                "failed", "turn_on_not_sent", None, plan.turn_on_sent, reached_cloud=True
+            )
+        return reason
 
     async def _wait(self, plans: list[_Sending], live: LiveConnection) -> None:
         """Until every device sent to has confirmed or its wait has ended."""
@@ -488,8 +535,10 @@ class MyLeviton:
             reason = "device_reported_different_state"
         elif plan.no_answer:
             reason = "no_answer_from_cloud"
-        elif not opened or (live.ended_at is not None and live.ended_at < plan.deadline):
+        elif not opened:
             reason = "no_live_connection"
+        elif live.ended_at is not None and live.ended_at < plan.deadline:
+            reason = "live_connection_lost"  # it dropped before this device's wait ended
         else:
             reason = "no_device_message"
         return DeviceOutcome("unconfirmed", reason, None, plan.turn_on_sent, reached_cloud=True)

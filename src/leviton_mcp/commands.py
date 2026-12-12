@@ -3,7 +3,7 @@ command lock, finding the target, each device's plan, the flame warning and the 
 of every result.
 
 A command reads the home fresh, matches names exactly with case ignored, refuses
-devices the cloud shows offline, and hands the brand one change per device. The brand
+devices the cloud shows offline, and hands the brand one instruction per device. The brand
 sends only confirmed requests, waits a few seconds for each device's own message and
 never resends. Once anything has been sent the tool returns a result, never an error,
 so that what was sent is never hidden.
@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from leviton_mcp import errors
-from leviton_mcp.brand import KINDS, Brand, Change, Device, DeviceOutcome, Home, Kind, Speed
+from leviton_mcp.brand import KINDS, Brand, Device, DeviceOutcome, Home, Instruction, Kind, Speed
 from leviton_mcp.command_cap import CommandCap
 from leviton_mcp.config import Settings
 from leviton_mcp.errors import HomeError
@@ -43,6 +43,7 @@ NOT_SENT_NOTES = {
     "rate_limited": "The cloud started limiting requests",
     "sign_in_rejected": "The cloud rejected the sign-in for a request",
     "no_answer_from_cloud": "The cloud did not answer a request",
+    "sign_in_failed": "The server could not sign in to send a request",
     "not_sendable": "The server could not send a request (see the server log)",
 }
 OUTCOME_ORDER = ("confirmed", "unconfirmed", "refused_offline", "skipped", "failed", "not_sent")
@@ -77,13 +78,13 @@ def _name_text(names: list[str]) -> str:
 class _Plan:
     device: Device
     kind: Kind
-    change: Change | None = None
+    instruction: Instruction | None = None
     outcome: DeviceOutcome | None = None
     brightness_note: str | None = None
 
 
-# A device's plan: its change, or the outcome that means nothing is sent to it.
-Planner = Callable[[Device, Kind], tuple[Change | None, DeviceOutcome | None, str | None]]
+# A device's plan: its instruction, or the outcome that means nothing is sent to it.
+Planner = Callable[[Device, Kind], tuple[Instruction | None, DeviceOutcome | None, str | None]]
 
 
 class Commands:
@@ -99,14 +100,19 @@ class Commands:
         self, device: str | None, room: str | None, kind: str | None
     ) -> CommandResult:
         return await self._run(
-            "turn_on", device, room, kind, None, lambda d, k: (Change("power_on"), None, None)
+            "turn_on", device, room, kind, None, lambda d, k: (Instruction("power_on"), None, None)
         )
 
     async def turn_off(
         self, device: str | None, room: str | None, kind: str | None
     ) -> CommandResult:
         return await self._run(
-            "turn_off", device, room, kind, None, lambda d, k: (Change("power_off"), None, None)
+            "turn_off",
+            device,
+            room,
+            kind,
+            None,
+            lambda d, k: (Instruction("power_off"), None, None),
         )
 
     async def set_brightness(
@@ -123,11 +129,17 @@ class Commands:
             )
         requested = int(brightness)
 
-        def plan(target: Device, _: Kind) -> tuple[Change | None, DeviceOutcome | None, str | None]:
+        def plan(
+            target: Device, _: Kind
+        ) -> tuple[Instruction | None, DeviceOutcome | None, str | None]:
             if target.control != "dimmer":
                 return None, DeviceOutcome("skipped", "cannot_dim"), None
             value, note = _within_range(target, requested)
-            return Change("brightness", brightness=value, then_turn_on=not target.on), None, note
+            return (
+                Instruction("brightness", brightness=value, then_turn_on=not target.on),
+                None,
+                note,
+            )
 
         return await self._run(
             "set_brightness", device, room, kind, {"brightness": requested}, plan
@@ -136,10 +148,12 @@ class Commands:
     async def set_speed(
         self, device: str | None, room: str | None, kind: str | None, speed: Speed
     ) -> CommandResult:
-        def plan(target: Device, _: Kind) -> tuple[Change | None, DeviceOutcome | None, str | None]:
+        def plan(
+            target: Device, _: Kind
+        ) -> tuple[Instruction | None, DeviceOutcome | None, str | None]:
             if target.control != "fan_speeds":
                 return None, DeviceOutcome("skipped", "no_speeds"), None
-            return Change("speed", speed=speed, then_turn_on=not target.on), None, None
+            return Instruction("speed", speed=speed, then_turn_on=not target.on), None, None
 
         return await self._run("set_speed", device, room, kind, {"speed": speed}, plan)
 
@@ -167,18 +181,22 @@ class Commands:
                 if not plan.device.online:
                     plan.outcome = DeviceOutcome("refused_offline")
                     continue
-                plan.change, plan.outcome, plan.brightness_note = planner(plan.device, plan.kind)
-            to_send = [p for p in plans if p.change is not None]
-            live = "not needed"
+                plan.instruction, plan.outcome, plan.brightness_note = planner(
+                    plan.device, plan.kind
+                )
+            to_send = [p for p in plans if p.instruction is not None]
+            live, stopped_by = "not needed", None
             if to_send:
-                self._cap.record()
+                # The cap counts the command only once a request is about to go out.
                 report = await self._brand.run_command(
-                    [(p.device, p.change) for p in to_send if p.change is not None]
+                    [(p.device, p.instruction) for p in to_send if p.instruction is not None],
+                    self._cap.record,
                 )
                 for plan, outcome in zip(to_send, report.outcomes, strict=True):
                     plan.outcome = outcome
                 live = "opened" if report.live_connection else "not opened"
-        return _result(command, target, requested, plans, live)
+                stopped_by = report.stopped_by
+        return _result(command, target, requested, plans, live, stopped_by)
 
 
 ALLOWED_KINDS: dict[CommandName, tuple[str, ...]] = {
@@ -311,6 +329,7 @@ def _result(
     requested: dict[str, Any] | None,
     plans: list[_Plan],
     live: str,
+    stopped_by: str | None,
 ) -> CommandResult:
     entries = []
     flames = []
@@ -322,22 +341,27 @@ def _result(
             "kind": plan.kind,
             "outcome": outcome.outcome,
         }
-        if outcome.reason and outcome.outcome != "not_sent":
+        if outcome.reason:
             entry["reason"] = outcome.reason
-        if outcome.http_status is not None:
+        if outcome.reason == "cloud_refused" and outcome.http_status is not None:
             entry["http_status"] = outcome.http_status
-        change = plan.change
-        if change is not None and outcome.reached_cloud:
-            if change.what == "brightness":
-                entry["brightness_set"] = change.brightness
+        order = plan.instruction
+        if order is not None and outcome.reached_cloud:
+            if order.what == "brightness":
+                entry["brightness_set"] = order.brightness
                 if plan.brightness_note:
                     entry["brightness_note"] = plan.brightness_note
-            elif change.what == "speed":
-                entry["speed_set"] = change.speed
+            elif order.what == "speed":
+                entry["speed_set"] = order.speed
+            stored = "brightness" if order.what == "brightness" else "speed"
             if outcome.reason == "turned_on_refused":
-                stored = "brightness" if change.what == "brightness" else "speed"
                 entry["note"] = f"The {stored} was stored, but turning the device on was refused."
-            elif change.then_turn_on and outcome.turn_on_sent:
+            elif outcome.reason == "turn_on_not_sent":
+                entry["note"] = (
+                    f"The {stored} was stored, but the request to turn the device on could not "
+                    "be sent."
+                )
+            elif order.then_turn_on and outcome.turn_on_sent:
                 entry["turned_on"] = True
         if (
             command == "turn_on"
@@ -370,15 +394,8 @@ def _result(
     if "refused_offline" in counts:
         result["offline_note"] = OFFLINE_NOTE
     if "not_sent" in counts:
-        why = next(
-            (p.outcome.reason for p in plans if p.outcome and p.outcome.outcome == "not_sent"),
-            None,
-        )
-        cause = NOT_SENT_NOTES.get(why or "", "An earlier request failed")
-        result["not_sent_note"] = (
-            f"{cause}, so the rest were left alone: nothing was sent to the devices marked "
-            "not_sent."
-        )
+        cause = NOT_SENT_NOTES.get(stopped_by or "", "A request failed")
+        result["not_sent_note"] = f"{cause}, so nothing was sent to the devices marked not_sent."
     result.log_detail = (
         ", ".join(f"{o} {n}" for o, n in counts.items()) + f"; live connection {live}"
     )

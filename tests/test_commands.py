@@ -12,7 +12,7 @@ from datetime import timedelta
 import httpx2
 import pytest
 
-from .cloud import FRESH_TOKEN, LOST, TOKEN, switch
+from .cloud import FRESH_TOKEN, HANG, LOST, TOKEN, login_response, switch
 from .conftest import NOW, call, code_of, data, error
 from .live import notification, report
 from .test_devices import write_overrides
@@ -435,7 +435,7 @@ async def test_a_connection_that_drops_mid_command(cloud, live, client):
     live.scripts[DESK] = "silent"
     result = await data(client, "turn_off", kind="light", room="Study")
     assert [d["outcome"] for d in result["devices"]] == ["unconfirmed"] * 3
-    assert [d["reason"] for d in result["devices"]] == ["no_live_connection"] * 3
+    assert [d["reason"] for d in result["devices"]] == ["live_connection_lost"] * 3
     assert len(cloud.patches()) == 3
 
 
@@ -469,6 +469,7 @@ async def test_a_stop_condition_leaves_the_rest_alone(cloud, client, reply, outc
     assert all("reason" not in d for d in rest)
     assert why in result["not_sent_note"]
     assert result["counts"] == {outcome: 1, "not_sent": 2}
+    assert "http_status" not in first  # only a plain refusal carries the status
 
 
 async def test_a_device_with_no_answer_can_still_confirm(cloud, client):
@@ -507,6 +508,90 @@ async def test_no_request_is_ever_sent_twice_to_a_device(cloud, live, client):
     await data(client, "turn_on", kind="light", room="Study")
     for command in (cloud.patches()[:5], cloud.patches()[5:]):
         assert len(command) == len(set(map(repr, command)))
+
+
+# --- a sign-in needed in the middle of a command ----------------------------------------
+
+EXPIRED = NOW + timedelta(days=60)  # past the cached token's life
+REJECTED_LOGIN = (401, {"error": {"statusCode": 401}})
+
+
+def expire_token_at(cloud, clock, event, *login_replies):
+    """When *event* happens, the token expires, so the next request must sign in first,
+    and the sign-in gets *login_replies*."""
+
+    def hook(item):
+        if item == event and clock.now != EXPIRED:
+            clock.now = EXPIRED
+            cloud.login_replies = list(login_replies)
+
+    cloud.timeline.hooks.append(hook)
+
+
+async def test_a_failed_sign_in_before_a_request_means_it_was_not_sent(cloud, clock, client):
+    expire_token_at(cloud, clock, ("ws", "sign-in"), httpx2.ReadTimeout)
+    result = await data(client, "turn_on", device="Den Hearth")
+    assert cloud.patches() == []
+    (device,) = result["devices"]
+    assert (device["outcome"], device["reason"]) == ("not_sent", "sign_in_failed")
+    assert "flame_warning" not in result and "flame_warning" not in device
+    assert "could not sign in" in result["not_sent_note"]
+    assert len(cloud.logins()) == 1
+
+
+async def test_a_turn_on_that_could_not_be_sent_after_a_brightness(cloud, clock, client):
+    expire_token_at(cloud, clock, ("PATCH", f"/api/IotSwitches/{DESK}", {"brightness": 40}),
+                    REJECTED_LOGIN)  # fmt: skip
+    result = await data(client, "set_brightness", device="Study Desk Light", brightness=40)
+    assert cloud.patches() == [(DESK, {"brightness": 40})]
+    (device,) = result["devices"]
+    assert (device["outcome"], device["reason"]) == ("failed", "turn_on_not_sent")
+    assert device["brightness_set"] == 40 and "turned_on" not in device
+    assert device["note"] == (
+        "The brightness was stored, but the request to turn the device on could not be sent."
+    )
+
+
+async def test_a_device_not_sendable_after_another_was_sent(cloud, clock, client):
+    expire_token_at(cloud, clock, ("PATCH", f"/api/IotSwitches/{DESK}", {"power": "OFF"}),
+                    REJECTED_LOGIN)  # fmt: skip
+    result = await data(client, "turn_off", kind="light", room="Study")
+    assert cloud.patches() == [(DESK, {"power": "OFF"})]
+    assert [(d["outcome"], d.get("reason")) for d in result["devices"]] == [
+        ("confirmed", None),
+        ("not_sent", "sign_in_failed"),
+        ("not_sent", None),
+    ]
+    assert result["not_sent_note"] == (
+        "The server could not sign in to send a request, so nothing was sent to the devices "
+        "marked not_sent."
+    )
+
+
+async def test_a_sign_in_that_hangs_is_cut_off_at_the_request_limit(cloud, clock, client):
+    expire_token_at(cloud, clock, ("ws", "sign-in"), HANG)
+    started = asyncio.get_running_loop().time()
+    result = await data(client, "turn_off", device="Study Lamp")
+    assert asyncio.get_running_loop().time() - started < 2.5  # the shortened 10 s is 1 s
+    assert result["devices"][0]["reason"] == "sign_in_failed"
+    assert cloud.patches() == []
+
+
+async def test_a_request_that_hangs_is_cut_off_at_the_request_limit(cloud, client):
+    cloud.patch_replies[STUDY_LAMP] = [HANG]
+    result = await data(client, "turn_off", kind="light", room="Study")
+    first, *rest = result["devices"]
+    assert (first["name"], first["outcome"]) == ("Study Desk Light", "confirmed")
+    assert [d["outcome"] for d in rest] == ["unconfirmed", "not_sent"]
+    assert rest[0]["reason"] == "no_answer_from_cloud"
+
+
+async def test_a_subscription_that_hangs_is_cut_off_at_the_ready_limit(cloud, live, client):
+    live.hang_subscribe = True
+    result = await data(client, "turn_off", device="Study Lamp")
+    assert result["devices"][0]["reason"] == "no_live_connection"
+    assert cloud.patches() == [(STUDY_LAMP, {"power": "OFF"})]
+    assert live.closed == 1
 
 
 # --- the flame warning -----------------------------------------------------------------
@@ -607,6 +692,21 @@ async def test_errors_reads_and_kind_changes_do_not_count(cloud, settings, clock
         await call(client, "set_brightness", device="Study Shelf Light", brightness=5)
         await data(client, "list_devices")
         await data(client, "set_device_kind", device="Den Fan", kind="fan")
+    for _ in range(30):
+        await data(client, "turn_off", device="Study Lamp")
+    assert code_of(await error(client, "turn_off", device="Study Lamp")) == "COMMAND_LIMIT"
+
+
+async def test_a_command_that_fails_before_sending_does_not_count(cloud, clock, client):
+    cloud.switch(SHELF)["id"] = "not-a-number"
+    for _ in range(31):
+        text = await error(client, "turn_on", device="Study Shelf Light")
+        assert code_of(text) == "SERVICE_UNAVAILABLE"
+    fresh = login_response(FRESH_TOKEN, created="2026-05-09T21:00:00.000Z")
+    expire_token_at(cloud, clock, ("ws", "sign-in"), httpx2.ReadTimeout, (200, fresh))
+    result = await data(client, "turn_on", device="Study Lamp")  # nothing could be sent
+    assert result["devices"][0]["outcome"] == "not_sent"
+    cloud.timeline.hooks.clear()
     for _ in range(30):
         await data(client, "turn_off", device="Study Lamp")
     assert code_of(await error(client, "turn_off", device="Study Lamp")) == "COMMAND_LIMIT"

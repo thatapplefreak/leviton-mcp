@@ -87,9 +87,13 @@ class LiveConnection:
     async def open_and_watch(
         self, switch_ids: Iterable[int], *, ready_timeout: float, settle: float
     ) -> bool:
-        """Connect, sign in, wait for "ready", subscribe to each switch, then wait
-        *settle* seconds (no subscription is acknowledged). False, and closed, if any
-        part fails or takes longer than *ready_timeout*: the command carries on."""
+        """Connect, sign in, wait for "ready" and subscribe to each switch, all within
+        *ready_timeout*, then wait *settle* seconds (no subscription is acknowledged).
+
+        False, and closed, if any part fails or takes too long, including a message the
+        guard refuses: the command carries on without it. Closed and re-raised if the
+        command is cancelled meanwhile.
+        """
         try:
             async with asyncio.timeout(ready_timeout):
                 self._socket = await self._opener(LIVE_URL)
@@ -102,15 +106,15 @@ class LiveConnection:
                     waiting.cancel()
                 if not self.open:
                     raise ConnectionError("closed before ready")
-            for switch_id in switch_ids:
-                await self._send(
-                    {
-                        "type": "subscribe",
-                        "subscription": {"modelName": "IotSwitch", "modelId": switch_id},
-                    }
-                )
+                for switch_id in switch_ids:
+                    await self._send(
+                        {
+                            "type": "subscribe",
+                            "subscription": {"modelName": "IotSwitch", "modelId": switch_id},
+                        }
+                    )
             await asyncio.sleep(settle)
-        except HomeError:
+        except asyncio.CancelledError:
             await self.close()
             raise
         except Exception as exc:  # any failure to connect: carry on without it
@@ -144,16 +148,20 @@ class LiveConnection:
                 await self._arrived.wait()
 
     async def close(self) -> None:
-        if self._reader is not None:
-            self._reader.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._reader
-        if self._socket is not None:
-            socket, self._socket = self._socket, None
-            with contextlib.suppress(Exception):
-                async with asyncio.timeout(CLOSE_TIMEOUT):
-                    await socket.close()
+        """Stop the reader and close the socket. Safe to call more than once, and the
+        socket is closed even if this task is cancelled while the reader stops."""
+        reader, self._reader = self._reader, None
+        socket, self._socket = self._socket, None
         self._end()
+        try:
+            if reader is not None:
+                reader.cancel()
+                await asyncio.wait({reader})
+        finally:
+            if socket is not None:
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(CLOSE_TIMEOUT):
+                        await socket.close()
 
     def _end(self) -> None:
         if not self._ended:

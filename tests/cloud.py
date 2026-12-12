@@ -9,6 +9,7 @@ applies it to its switch records as the real cloud does.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import re
@@ -290,10 +291,17 @@ class FakeCloud:
     # Called with (switch ID, body) when a PATCH is accepted: the fake live connection.
     on_accepted: list[Callable[[int, dict], None]] = field(default_factory=list)
     # Every request and live connection event in order, for tests of ordering.
-    timeline: list[tuple] = field(default_factory=list)
+    timeline: Timeline = field(default_factory=lambda: Timeline())
 
     def transport(self) -> httpx2.MockTransport:
-        return httpx2.MockTransport(self.handle)
+        return httpx2.MockTransport(self.handle_async)
+
+    async def handle_async(self, request: httpx2.Request) -> httpx2.Response:
+        """As ``handle``, but a HANG reply never answers (until the caller gives up)."""
+        response = self.handle(request)
+        if response is HANG:
+            await asyncio.Event().wait()
+        return response
 
     def logins(self) -> list[Sent]:
         return [s for s in self.sent if s.method == "POST"]
@@ -337,7 +345,12 @@ class FakeCloud:
         if method == "POST":
             if not self.login_replies:
                 raise AssertionError("unexpected login")
-            status, payload = self.login_replies.pop(0)
+            reply = self.login_replies.pop(0)
+            if reply is HANG:
+                return HANG
+            if not isinstance(reply, tuple):
+                raise reply("canned failure", request=request)
+            status, payload = reply
             if status == 200 and self.accept_new_tokens:
                 self.valid_tokens.add(payload["id"])
             return httpx2.Response(status, json=payload)
@@ -359,6 +372,8 @@ class FakeCloud:
             raise AssertionError("a switch PATCH without the JSON content type")
         replies = self.patch_replies.get(switch_id, [])
         reply = replies.pop(0) if replies else 200
+        if reply is HANG:
+            return HANG
         if not isinstance(reply, int) and reply is not LOST:
             raise reply("canned failure", request=request)
         if token not in self.valid_tokens:
@@ -399,6 +414,31 @@ class FakeCloud:
 
 
 LOST = object()  # a PATCH the cloud applies but never answers
+HANG = object()  # a request the cloud never answers, and does not apply
+
+
+class Timeline(list):
+    """Every request and live connection event in order. Tests can wait for an event,
+    and hooks run as each one is added (to change the fakes mid-command)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.hooks: list[Any] = []
+        self._changed: asyncio.Event | None = None
+
+    def append(self, item: Any) -> None:
+        super().append(item)
+        for hook in list(self.hooks):
+            hook(item)
+        if self._changed is not None:
+            self._changed.set()
+
+    async def reached(self, item: Any) -> None:
+        while item not in self:
+            self._changed = asyncio.Event()
+            await self._changed.wait()
+
+
 REJECTED = {"error": {"statusCode": 401, "code": "AUTHORIZATION_REQUIRED"}}
 
 

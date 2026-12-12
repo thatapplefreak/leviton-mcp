@@ -143,6 +143,8 @@ class FakeSocket:
         if type(switch_id) is not int:
             live.problem(f"a subscription id that is not a number: {switch_id!r}")
             return
+        if self._live.hang_subscribe:
+            await asyncio.Event().wait()
         if switch_id in self.subscribed:
             live.problem(f"a second subscription to {switch_id}")
         self.subscribed.add(switch_id)
@@ -190,6 +192,7 @@ class FakeLive:
     scripts: dict[int, str] = field(default_factory=dict)
     refuse: bool = False  # the connection cannot be opened
     never_ready: bool = False
+    hang_subscribe: bool = False  # a subscription is never taken
     drop_after: int | None = None  # the cloud closes the connection after this many PATCHes
     extra_messages: list[str] = field(default_factory=list)  # sent before "ready"
     urls: list[str] = field(default_factory=list)

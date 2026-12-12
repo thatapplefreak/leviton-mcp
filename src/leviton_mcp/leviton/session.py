@@ -200,17 +200,21 @@ class MyLevitonSession:
         """The whole login response of the token in use, for the live connection."""
         return (await self._current()).response
 
+    async def command_token(self) -> str:
+        """The token for one command request, obtained as its own step: it may sign in,
+        as any call may, so a failure here means the request was never sent."""
+        return (await self._current()).value
+
     async def send_command(
-        self, switch_id: str, body: Mapping[str, Any], time_limit: float
+        self, switch_id: str, body: Mapping[str, Any], token: str, time_limit: float
     ) -> Reply:
-        """Send one confirmed switch PATCH, once. The reply is returned for any status:
-        a 401 here does not sign in, does not discard the token and is not retried,
-        because a command must never be sent twice."""
-        token = await self._current()
+        """Send one confirmed switch PATCH, once, with *token*. The reply is returned for
+        any status: a 401 here does not sign in, does not discard the token and is not
+        retried, because a command must never be sent twice."""
         return await self._http.send(
             "PATCH",
             f"/IotSwitches/{switch_id}",
-            token=token.value,
+            token=token,
             body=body,
             time_limit=time_limit,
         )
