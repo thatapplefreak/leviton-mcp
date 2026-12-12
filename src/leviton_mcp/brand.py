@@ -8,7 +8,7 @@ results sit above this interface, in the tool surface.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -17,6 +17,7 @@ KINDS: tuple[Kind, ...] = ("light", "fan", "appliance", "open_flame_appliance")
 Control = Literal["on_off", "dimmer", "fan_speeds"]
 Speed = Literal["low", "medium", "high", "max"]
 View = Literal["day", "7_days", "30_days", "12_months"]
+Outcome = Literal["confirmed", "unconfirmed", "refused_offline", "skipped", "failed", "not_sent"]
 
 
 @dataclass(frozen=True)
@@ -86,8 +87,41 @@ class Usage:
     circuits: Mapping[str, tuple[UsageRow, ...]]  # by circuit key
 
 
+@dataclass(frozen=True)
+class Change:
+    """What one device is to be given by a command.
+
+    ``power_on`` and ``power_off`` take no value. ``brightness`` takes a value already
+    kept within the light's range, and ``speed`` a speed. ``then_turn_on`` asks for the
+    device to be turned on after the brightness or speed: the tool layer decides it from
+    the fresh read.
+    """
+
+    what: Literal["power_on", "power_off", "brightness", "speed"]
+    brightness: int | None = None
+    speed: Speed | None = None
+    then_turn_on: bool = False
+
+
+@dataclass(frozen=True)
+class DeviceOutcome:
+    """What became of one device in a command."""
+
+    outcome: Outcome
+    reason: str | None = None
+    http_status: int | None = None  # the cloud's answer, for a failure
+    turn_on_sent: bool = False  # a request to turn the device on was sent
+    reached_cloud: bool = False  # at least one request was sent
+
+
+@dataclass(frozen=True)
+class CommandReport:
+    outcomes: tuple[DeviceOutcome, ...]  # one per device, in the order given
+    live_connection: bool  # whether the live connection opened
+
+
 class Brand(Protocol):
-    """A brand's cloud, seen only through reads."""
+    """A brand's cloud: reads, and one command operation."""
 
     async def read_home(self) -> Home:
         """The rooms and the devices, read fresh."""
@@ -99,6 +133,15 @@ class Brand(Protocol):
 
     async def read_usage(self, view: View) -> Usage:
         """Usage for one view: whole home, each panel, each metered circuit."""
+        ...
+
+    async def run_command(self, changes: Sequence[tuple[Device, Change]]) -> CommandReport:
+        """Send each device its change, in this order, and wait a few seconds for each
+        device's own message. Never resends.
+
+        Devices refused offline or skipped are never passed in. Raises ``HomeError``
+        only before anything is sent; from then on every failure is an outcome.
+        """
         ...
 
     async def close(self) -> None:

@@ -2,11 +2,13 @@
 
 import json
 import logging
+import re
 
 import httpx2
 import pytest
 from fastmcp import Client
 
+from leviton_mcp import redact as redact_module
 from leviton_mcp.errors import HomeError
 from leviton_mcp.leviton.client import LevitonHttp
 from leviton_mcp.redact import install_log_scrubbing
@@ -28,13 +30,20 @@ from .cloud import (
 )
 from .conftest import call, code_of, data
 
-TOOLS = {
+READ_TOOLS = {
     "list_devices": {"room", "kind"},
     "what_is_on": {"room"},
     "list_panels": set(),
     "usage": {"view", "panel", "circuit"},
     "current_draw": {"panel", "circuit"},
 }
+COMMAND_TOOLS = {
+    "turn_on": {"device", "room", "kind"},
+    "turn_off": {"device", "room", "kind"},
+    "set_brightness": {"device", "room", "kind", "brightness"},
+    "set_speed": {"device", "room", "kind", "speed"},
+}
+TOOLS = READ_TOOLS | COMMAND_TOOLS | {"set_device_kind": {"device", "kind"}}
 CHANGE_WORDS = ("set", "turn", "switch", "toggle", "update", "delete", "control", "command",
                 "write", "patch", "bandwidth", "trip", "brighten")  # fmt: skip
 
@@ -46,7 +55,7 @@ def answers(cloud):
 
 
 async def run_every_tool(client) -> list:
-    """Every tool, with every kind of scope, as a client would call them."""
+    """Every tool, with every kind of target, as a client would call them."""
     calls = [
         ("list_devices", {}),
         ("list_devices", {"room": "Den", "kind": "fan"}),
@@ -58,18 +67,29 @@ async def run_every_tool(client) -> list:
         ("usage", {"view": "7_days", "panel": "House Panel"}),
         ("usage", {"view": "30_days", "circuit": "Well Pump"}),
         ("usage", {"view": "12_months"}),
+        ("turn_on", {"device": "Den Hearth"}),
+        ("turn_off", {"kind": "light"}),
+        ("set_brightness", {"device": "Study Lamp", "brightness": 95}),
+        ("set_brightness", {"kind": "light", "brightness": 30}),
+        ("set_speed", {"kind": "fan", "room": "Den", "speed": "high"}),
+        ("set_device_kind", {"device": "Den Hearth", "kind": "open_flame_appliance"}),
+        ("turn_on", {"kind": "appliance", "room": "Den"}),
+        ("turn_on", {"kind": "open_flame_appliance"}),
+        ("set_device_kind", {"device": "Den Hearth", "kind": "no_override"}),
         ("list_devices", {"room": "Nowhere"}),
     ]
     return [await call(client, name, **arguments) for name, arguments in calls]
 
 
-async def test_exactly_the_five_read_tools_exist(client):
+async def test_exactly_the_ten_tools_exist(client):
     tools = await client.list_tools()
     assert {t.name for t in tools} == set(TOOLS)
 
 
-async def test_every_tool_is_annotated_as_a_read(client):
+async def test_the_read_tools_are_annotated_as_reads(client):
     for tool in await client.list_tools():
+        if tool.name not in READ_TOOLS:
+            continue
         hints = tool.annotations
         assert hints.read_only_hint is True, tool.name
         assert hints.idempotent_hint is True, tool.name
@@ -77,10 +97,56 @@ async def test_every_tool_is_annotated_as_a_read(client):
         assert hints.destructive_hint in (None, False), tool.name
 
 
-async def test_no_tool_offers_to_change_anything(client):
+async def test_the_tools_that_change_things_are_annotated_so(client):
     for tool in await client.list_tools():
+        if tool.name in READ_TOOLS:
+            continue
+        hints = tool.annotations
+        assert hints.read_only_hint is False, tool.name
+        assert hints.destructive_hint is False, tool.name
+        assert hints.open_world_hint is True, tool.name
+        # Commands are not idempotent, to discourage repeating a call; the kind override is.
+        assert hints.idempotent_hint is (tool.name == "set_device_kind"), tool.name
+
+
+async def test_no_read_tool_offers_to_change_anything(client):
+    for tool in await client.list_tools():
+        if tool.name not in READ_TOOLS:
+            continue
         words = tool.name.split("_") + tool.description.lower().replace(",", " ").split()
         assert not any(word.startswith(CHANGE_WORDS) for word in words), tool.name
+
+
+async def test_the_command_inputs_take_only_the_allowed_values(client):
+    tools = {t.name: t.input_schema["properties"] for t in await client.list_tools()}
+    kinds = ["light", "fan", "appliance", "open_flame_appliance"]
+    for name in ("turn_on", "turn_off"):
+        assert enum_of(tools[name]["kind"]) == kinds
+    assert enum_of(tools["set_brightness"]["kind"]) == ["light"]
+    assert enum_of(tools["set_speed"]["kind"]) == ["fan"]
+    assert enum_of(tools["set_speed"]["speed"]) == ["low", "medium", "high", "max"]
+    brightness = tools["set_brightness"]["brightness"]
+    assert (brightness["type"], brightness["minimum"], brightness["maximum"]) == ("integer", 1, 100)
+    assert enum_of(tools["set_device_kind"]["kind"]) == [*kinds, "no_override"]
+
+
+def enum_of(schema: dict) -> list:
+    """The allowed values of a schema property, whether optional or not."""
+    for option in [schema, *schema.get("anyOf", [])]:
+        if "enum" in option:
+            return option["enum"]
+        if "const" in option:
+            return [option["const"]]
+    raise AssertionError(schema)
+
+
+async def test_the_command_descriptions_say_what_clients_must_know(client):
+    tools = {t.name: t.description for t in await client.list_tools()}
+    assert "last speed" in tools["turn_on"] and "flame warning" in tools["turn_on"]
+    for phrase in ("nearest allowed value", "says what was set", "is turned on",
+                   "skipped", "refused when named", "turn_off"):  # fmt: skip
+        assert phrase in tools["set_brightness"], phrase
+    assert "off is turned on at that speed" in tools["set_speed"]
 
 
 async def test_no_input_is_a_brand_id(client):
@@ -97,18 +163,30 @@ async def test_tool_names_and_descriptions_are_brand_neutral(client):
 
 
 async def test_the_server_instructions_say_what_clients_must_know():
+    text = " ".join(INSTRUCTIONS.split())
     for phrase in (
-        "Nothing in the home can be changed",
+        "Five tools read and five change things",
+        "only send a command the owner asked for in this conversation, once",
+        "`appliance` includes open-flame appliances; `light` never includes an appliance",
+        "`flame_warning` must always be passed on to the owner",
+        "`unconfirmed` is common even when the command worked",
+        "Never resend on your own",
+        "`refused_offline`: nothing was sent",
+        "`COMMAND_LIMIT` means a runaway loop was suspected and nothing was sent",
+        "`set_device_kind`",
         "as the cloud last recorded",
         "last known",
         "last reported change",
         "never estimate",
         "never pick a substitute",
         "`[CODE] message`",
-        "`TWO_FACTOR_REQUIRED`, `AUTH_FAILURE` and\n  `ACCOUNT_LOCKED` need the owner",
+        "`TWO_FACTOR_REQUIRED` and `ACCOUNT_LOCKED` need the owner",
+        "`AUTH_FAILURE` after the password was rejected also needs the owner",
+        "`AUTH_FAILURE` after a fresh token was rejected, and `RATE_LIMITED`, clear by "
+        "themselves after 15 minutes",
         "do not retry",
     ):
-        assert phrase in INSTRUCTIONS, phrase
+        assert phrase in text, phrase
 
 
 async def test_no_result_contains_an_identifier_or_a_secret(cloud, settings, client):
@@ -119,7 +197,8 @@ async def test_no_result_contains_an_identifier_or_a_secret(cloud, settings, cli
         c.text for r in results for c in r.content
     )
     for leaked in (TOKEN, FRESH_TOKEN, EMAIL, PASSWORD, USER_ID, str(RESIDENCE_ID), HOUSE_HUB,
-                   BARN_HUB, "SER0000", "192.0.2.", "00:00:5E", "Example Lane"):  # fmt: skip
+                   BARN_HUB, "SER0000", "192.0.2.", "00:00:5E", "Example Lane", "client_id",
+                   "client-0001", "rssi", "chgReason", "conn-0001", "IotSwitch"):  # fmt: skip
         assert leaked not in text, leaked
     for key in ('"id"', '"serial', '"mac"', '"localIP"', '"key"', '"residenceId"'):
         assert key not in text, key
@@ -129,17 +208,26 @@ async def test_only_the_login_post_and_the_confirmed_gets_are_sent(cloud, settin
     settings.token_path.unlink()
     cloud.login_replies = [(200, login_response(FRESH_TOKEN))]
     results = await run_every_tool(client)
-    assert [r.is_error for r in results] == [False] * 10 + [True]  # only the wrong room fails
-    assert code_of(results[-1].content[0].text) == "UNKNOWN_ROOM"
+    errors = [r.content[0].text for r in results if r.is_error]
+    assert len(errors) == 1 and code_of(errors[0]) == "UNKNOWN_ROOM", errors  # the wrong room
     for sent in cloud.sent:
         assert is_confirmed(sent.method, sent.path), (sent.method, sent.path)
-    assert {s.method for s in cloud.sent} == {"GET", "POST"}
+    assert {s.method for s in cloud.sent} == {"GET", "POST", "PATCH"}
     (login,) = cloud.logins()
     assert login.body == {"email": EMAIL, "password": PASSWORD}  # never a code
     assert all(s.body is None for s in cloud.reads())
     for sent in cloud.sent:
         assert sent.headers["accept"] == "application/json"
         assert sent.headers["user-agent"] == "Mozilla/5.0"
+    patches = [s for s in cloud.sent if s.method == "PATCH"]
+    assert patches
+    for sent in patches:
+        assert re.fullmatch(r"/api/IotSwitches/[0-9]+", sent.path)
+        assert sent.body in ({"power": "ON"}, {"power": "OFF"}) or (
+            list(sent.body) == ["brightness"] and type(sent.body["brightness"]) is int
+        )
+        assert sent.query == {} and sent.headers["authorization"] == FRESH_TOKEN
+        assert sent.headers["content-type"] == "application/json"
     for sent in cloud.reads():
         if "EnergyConsumption" in sent.path:
             assert sent.query["access_token"] == FRESH_TOKEN
@@ -153,8 +241,32 @@ async def test_only_the_login_post_and_the_confirmed_gets_are_sent(cloud, settin
 @pytest.mark.parametrize(
     ("method", "path", "query", "body"),
     [
-        ("PATCH", "/IotSwitches/1", {}, {"power": "ON"}),
+        ("PATCH", "/IotSwitches/1", {}, {"power": "ON", "brightness": 50}),
+        ("PATCH", "/IotSwitches/1", {}, {"identify": 3}),
+        ("PATCH", "/IotSwitches/1", {}, {"bandwidth": 1}),
+        ("PATCH", "/IotSwitches/1", {}, {}),
+        ("PATCH", "/IotSwitches/1", {}, None),
+        ("PATCH", "/IotSwitches/1", {}, {"power": "on"}),
+        ("PATCH", "/IotSwitches/1", {}, {"power": True}),
+        ("PATCH", "/IotSwitches/1", {}, {"brightness": 0}),
+        ("PATCH", "/IotSwitches/1", {}, {"brightness": 101}),
+        ("PATCH", "/IotSwitches/1", {}, {"brightness": 50.5}),
+        ("PATCH", "/IotSwitches/1", {}, {"brightness": 50.0}),
+        ("PATCH", "/IotSwitches/1", {}, {"brightness": "50"}),
+        ("PATCH", "/IotSwitches/1", {}, {"brightness": True}),
+        ("PATCH", "/IotSwitches/1", {"filter": "x"}, {"power": "ON"}),
+        ("PATCH", "/IotSwitches/abc", {}, {"power": "ON"}),
+        ("PATCH", "/IotSwitches/1/extra", {}, {"power": "ON"}),
+        ("PATCH", "/IotSwitches/١", {}, {"power": "ON"}),  # a digit, but not 0-9
         ("PATCH", "/IotWhems/1000_AAAA_0001", {}, {"bandwidth": 1}),
+        ("PATCH", "/ResidentialBreakers/b-10", {}, {"remoteTrip": True}),
+        ("PATCH", "/ResidentialBreakers/b-10", {}, {"remoteOn": True}),
+        ("PATCH", "/IotCts/31", {}, {"power": "ON"}),
+        ("PATCH", "/ResidentialBreakerPanels/1", {}, {"power": "OFF"}),
+        ("PUT", "/IotSwitches/1", {}, {"power": "ON"}),
+        ("DELETE", "/IotSwitches/1", {}, None),
+        ("GET", "/IotSwitches/1", {}, None),
+        ("POST", "/IotSwitches/1", {}, {"power": "ON"}),
         ("GET", "/Person/abc", {}, None),
         ("GET", "/Residences/1/residentialBreakerPanels", {}, None),
         ("POST", "/Person/logout", {}, None),
@@ -178,6 +290,28 @@ async def test_the_client_refuses_any_other_request_before_the_network(method, p
         await client.send(method, path, query=query, body=body)
     assert raised.value.code == "INTERNAL"
     assert sent == []
+    await client.close()
+
+
+@pytest.mark.parametrize(
+    "body", [{"power": "ON"}, {"power": "OFF"}, {"brightness": 1}, {"brightness": 100}]
+)
+async def test_the_client_sends_the_confirmed_switch_patch(body):
+    sent = []
+
+    def answer(request):
+        sent.append(request)
+        return httpx2.Response(200, json={})
+
+    client = LevitonHttp(httpx2.MockTransport(answer))
+    reply = await client.send("PATCH", "/IotSwitches/201", token=TOKEN, body=body)
+    assert reply.status == 200
+    (request,) = sent
+    assert request.method == "PATCH" and request.url.path == "/api/IotSwitches/201"
+    assert request.url.query == b""
+    assert json.loads(request.content) == body
+    assert request.headers["content-type"] == "application/json"
+    assert request.headers["authorization"] == TOKEN
     await client.close()
 
 
@@ -205,6 +339,20 @@ async def test_logs_hold_no_password_or_token_even_at_debug(cloud, settings, mak
     assert "EnergyConsumption" in rendered or "Tool usage: ok" in rendered
     for secret in (TOKEN, FRESH_TOKEN, PASSWORD, EMAIL):
         assert secret not in rendered
+
+
+async def test_the_email_in_a_cached_login_is_scrubbed_without_a_sign_in(
+    cloud, client, monkeypatch, caplog
+):
+    """The live connection sends the whole login response, email included. With a cached
+    token no sign-in loads the credentials, so the cached response itself registers it."""
+    install_log_scrubbing()
+    monkeypatch.setattr(redact_module, "_known_secrets", set())
+    await data(client, "turn_on", device="Study Lamp")
+    assert cloud.logins() == []
+    logging.getLogger("leviton_mcp.test").warning("stray %s", EMAIL)
+    rendered = "\n".join(r.getMessage() for r in caplog.records)
+    assert "stray ***" in rendered and EMAIL not in rendered
 
 
 async def test_one_log_line_per_call_and_outcome_without_arguments(client, caplog):

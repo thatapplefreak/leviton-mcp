@@ -9,16 +9,19 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from leviton_mcp import errors
 from leviton_mcp.brand import (
+    Change,
     Circuit,
+    CommandReport,
     Device,
+    DeviceOutcome,
     Home,
     Panel,
     Panels,
@@ -29,7 +32,9 @@ from leviton_mcp.brand import (
 )
 from leviton_mcp.errors import HomeError
 from leviton_mcp.leviton.client import LevitonHttp, Reply
+from leviton_mcp.leviton.confirmation import verdict
 from leviton_mcp.leviton.icons import kind_for
+from leviton_mcp.leviton.live import LiveConnection, SocketOpener, open_websocket
 from leviton_mcp.leviton.session import MyLevitonSession
 from leviton_mcp.times import Clock
 
@@ -42,6 +47,34 @@ WHOLE_HOME_USAGE_TYPE = "GRID_POWER"
 
 # Speed levels confirmed live: 25, 50, 75 and 100. In-between levels go to the nearest.
 _SPEED_LEVELS: tuple[tuple[int, Speed], ...] = ((25, "low"), (50, "medium"), (75, "high"))
+SPEED_LEVEL: dict[Speed, int] = {"low": 25, "medium": 50, "high": 75, "max": 100}
+_POWER_ON = {"power": "ON"}
+
+
+@dataclass(frozen=True)
+class Timings:
+    """How long a command waits, in seconds. Fixed in code; tests shorten them."""
+
+    ready: float = 5.0  # from connecting to "ready", else carry on without it
+    settle: float = 1.0  # after subscribing, before the first request
+    request: float = 10.0  # one command request
+    confirm: float = 5.0  # for the device's own message, after its last request
+
+
+@dataclass
+class _Sending:
+    """One device's progress through a command."""
+
+    switch_id: str
+    bodies: list[dict[str, Any]]
+    sent: dict[str, Any] = field(default_factory=dict)  # every field sent, merged
+    mark: int = 0
+    deadline: float = 0.0
+    outcome: DeviceOutcome | None = None  # decided without the device's message
+    waiting: bool = False
+    turn_on_sent: bool = False
+    no_answer: bool = False
+
 
 # view -> (request path suffix, date parameter name)
 _ENERGY_CALLS: dict[str, tuple[str, str]] = {
@@ -198,13 +231,46 @@ class _Residence:
     rate: float | None
 
 
+def _bodies(change: Change) -> list[dict[str, Any]]:
+    """The confirmed single-field requests for *change*, in the order to send them.
+
+    Brightness (or speed) goes before power, so that a light that was off does not
+    come on at its old brightness first.
+    """
+    if change.what == "power_on":
+        return [dict(_POWER_ON)]
+    if change.what == "power_off":
+        return [{"power": "OFF"}]
+    if change.what == "brightness" and change.brightness is not None:
+        first = {"brightness": change.brightness}
+    elif change.what == "speed" and change.speed is not None:
+        first = {"brightness": SPEED_LEVEL[change.speed]}
+    else:
+        raise HomeError(errors.INTERNAL, "Unexpected internal error. See the server log.")
+    return [first, dict(_POWER_ON)] if change.then_turn_on else [first]
+
+
+# A refusal that stops the rest of a command, and why.
+_STOPPING = {429: "rate_limited", 401: "sign_in_rejected"}
+
+
 class MyLeviton:
     """The brand implementation for My Leviton. Implements ``brand.Brand``."""
 
-    def __init__(self, session: MyLevitonSession, http: LevitonHttp, clock: Clock) -> None:
+    def __init__(
+        self,
+        session: MyLevitonSession,
+        http: LevitonHttp,
+        clock: Clock,
+        *,
+        socket_opener: SocketOpener = open_websocket,
+        timings: Timings | None = None,
+    ) -> None:
         self._session = session
         self._http = http
         self._clock = clock
+        self._socket_opener = socket_opener
+        self._timings = timings or Timings()
         self._residence: _Residence | None = None
 
     async def close(self) -> None:
@@ -334,6 +400,99 @@ class MyLeviton:
             panels=panels,
             circuits=circuits,
         )
+
+    async def run_command(self, changes: Sequence[tuple[Device, Change]]) -> CommandReport:
+        plans = [_Sending(device.key, _bodies(change)) for device, change in changes]
+        if not all(p.switch_id.isascii() and p.switch_id.isdigit() for p in plans):
+            raise _not_understood()  # switch IDs are numbers; checked before anything is sent
+        timings = self._timings
+        live = LiveConnection(self._socket_opener, await self._session.login_response())
+        opened = await live.open_and_watch(
+            [int(p.switch_id) for p in plans], ready_timeout=timings.ready, settle=timings.settle
+        )
+        try:
+            stop: str | None = None
+            for plan in plans:
+                if stop is not None:
+                    plan.outcome = DeviceOutcome("not_sent", stop)
+                    continue
+                stop = await self._send_all(plan, live)
+            await self._wait(plans, live)
+        finally:
+            await live.close()
+        return CommandReport(tuple(self._outcome(p, live, opened) for p in plans), opened)
+
+    async def _send_all(self, plan: _Sending, live: LiveConnection) -> str | None:
+        """Send one device its requests, one after the other, never twice. Returns why
+        the rest of the command must stop, if it must."""
+        plan.mark = live.mark()
+        for index, body in enumerate(plan.bodies):
+            plan.sent.update(body)
+            plan.turn_on_sent = plan.turn_on_sent or body == _POWER_ON
+            try:
+                reply = await self._session.send_command(
+                    plan.switch_id, body, self._timings.request
+                )
+            except HomeError as exc:
+                if exc.code not in (errors.TIMEOUT, errors.SERVICE_UNAVAILABLE):
+                    # Refused before it left (the session could not give a token): the
+                    # earlier requests must still be reported, so this is an outcome too.
+                    _LOGGER.warning("A command request could not be sent: %s", exc.code)
+                    if index == 0:
+                        plan.outcome = DeviceOutcome("not_sent", "not_sendable")
+                    else:
+                        plan.outcome = DeviceOutcome(
+                            "failed", "turned_on_refused", None, False, reached_cloud=True
+                        )
+                    return "not_sendable"
+                # Whether the cloud applied it is unknown, so the device may still report.
+                plan.no_answer = plan.waiting = True
+                plan.deadline = live.now() + self._timings.confirm
+                return "no_answer_from_cloud"
+            if reply.status != 200:
+                _LOGGER.warning("My Leviton refused a command request: HTTP %d", reply.status)
+                if index > 0:
+                    reason = "turned_on_refused"
+                else:
+                    reason = _STOPPING.get(reply.status, "cloud_refused")
+                plan.outcome = DeviceOutcome(
+                    "failed", reason, reply.status, plan.turn_on_sent, reached_cloud=True
+                )
+                return _STOPPING.get(reply.status)
+        plan.waiting = True
+        plan.deadline = live.now() + self._timings.confirm
+        return None
+
+    async def _wait(self, plans: list[_Sending], live: LiveConnection) -> None:
+        """Until every device sent to has confirmed or its wait has ended."""
+        while live.open:
+            pending = [
+                p
+                for p in plans
+                if p.waiting
+                and live.now() < p.deadline
+                and verdict(p.sent, live.messages_since(p.mark, p.deadline), p.switch_id) is None
+            ]
+            if not pending:
+                return
+            seen = live.mark()
+            await live.wait_for_message(seen, min(p.deadline for p in pending) - live.now())
+
+    def _outcome(self, plan: _Sending, live: LiveConnection, opened: bool) -> DeviceOutcome:
+        if plan.outcome is not None:
+            return plan.outcome
+        found = verdict(plan.sent, live.messages_since(plan.mark, plan.deadline), plan.switch_id)
+        if found == "confirmed":
+            return DeviceOutcome("confirmed", None, None, plan.turn_on_sent, reached_cloud=True)
+        if found == "different":
+            reason = "device_reported_different_state"
+        elif plan.no_answer:
+            reason = "no_answer_from_cloud"
+        elif not opened or (live.ended_at is not None and live.ended_at < plan.deadline):
+            reason = "no_live_connection"
+        else:
+            reason = "no_device_message"
+        return DeviceOutcome("unconfirmed", reason, None, plan.turn_on_sent, reached_cloud=True)
 
 
 def _unique(values: Iterable[Any]) -> list[Any]:

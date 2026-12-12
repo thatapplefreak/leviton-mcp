@@ -16,6 +16,7 @@ classifiers = [
 dependencies = [
     "fastmcp>=4.2.9",
     "httpx2>=2.18.1",  # already a FastMCP dependency; used directly for My Leviton
+    "websockets>=17.4",  # already a FastMCP dependency; used directly for the live connection
 ]
 
 [project.scripts]

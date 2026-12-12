@@ -3,8 +3,9 @@
 Every request is checked against the list below before it is handed to the
 transport, and anything else is refused without touching the network. The list
 holds only requests marked confirmed (✅) in ``research/API.md``: the one login
-POST and a handful of GETs. No PATCH exists here, so this client cannot send a
-command or switch a panel into live mode.
+POST, a handful of GETs, and one write: a PATCH of one switch with exactly one of
+three single-field bodies. No other model can be patched, so this client cannot
+switch a circuit, trip a breaker or put a panel into live mode.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ TIMEOUT_SECONDS = 30.0
 _HEADERS = {"Accept": "application/json", "User-Agent": "Mozilla/5.0"}
 
 _ID = r"[A-Za-z0-9_-]+"
+_SWITCH_ID = r"[0-9]+"  # switch IDs are numbers
 
 
 @dataclass(frozen=True)
@@ -65,9 +67,11 @@ ALLOWED = (
     _energy("Week", "startDay"),
     _energy("Month", "billingDayInMonth"),
     _energy("Year", "billingDayInEndMonth"),
+    _allow("PATCH", rf"/IotSwitches/{_SWITCH_ID}"),
 )
 _LOGIN_QUERY = {"include": "user"}
 _LOGIN_BODY_KEYS = frozenset({"email", "password"})
+MIN_BRIGHTNESS, MAX_BRIGHTNESS = 1, 100
 
 
 @dataclass(frozen=True)
@@ -97,8 +101,23 @@ def check_allowed(
     if method == "POST":
         if dict(query) != _LOGIN_QUERY or body is None or set(body) != _LOGIN_BODY_KEYS:
             raise _refuse(method, path)
+    elif method == "PATCH":
+        if not _confirmed_switch_body(body):
+            raise _refuse(method, path)
     elif body is not None:
         raise _refuse(method, path)
+
+
+def _confirmed_switch_body(body: Mapping[str, Any] | None) -> bool:
+    """Exactly one field: power ON or OFF, or a whole-number brightness from 1 to 100."""
+    if body is None or len(body) != 1:
+        return False
+    ((field, value),) = body.items()
+    if field == "power":
+        return isinstance(value, str) and value in ("ON", "OFF")
+    if field == "brightness":
+        return type(value) is int and MIN_BRIGHTNESS <= value <= MAX_BRIGHTNESS
+    return False
 
 
 class LevitonHttp:
@@ -121,7 +140,10 @@ class LevitonHttp:
         query: Mapping[str, str] | None = None,
         token: str | None = None,
         body: Mapping[str, Any] | None = None,
+        time_limit: float | None = None,
     ) -> Reply:
+        """Send one request. *time_limit*, in seconds, replaces the default for this
+        request only."""
         query = dict(query or {})
         check_allowed(method, path, query, body)
         headers = dict(_HEADERS)
@@ -129,7 +151,12 @@ class LevitonHttp:
             headers["Authorization"] = token  # the raw token, no "Bearer"
         try:
             response = await self._client.request(
-                method, path, params=query or None, headers=headers, json=body
+                method,
+                path,
+                params=query or None,
+                headers=headers,
+                json=body,
+                timeout=TIMEOUT_SECONDS if time_limit is None else time_limit,
             )
         except httpx2.TimeoutException:
             raise HomeError(errors.TIMEOUT, "My Leviton did not answer in time.") from None

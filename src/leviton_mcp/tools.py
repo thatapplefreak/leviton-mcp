@@ -58,11 +58,11 @@ KIND_FILTERS: dict[str, frozenset[Kind]] = {
 }
 
 
-def _folded(name: str) -> str:
+def folded(name: str) -> str:
     return name.strip().casefold()
 
 
-def _listing(names: Iterable[str]) -> str:
+def listing(names: Iterable[str]) -> str:
     unique = sorted(set(names), key=str.casefold)
     return ", ".join(unique) if unique else "(none)"
 
@@ -90,19 +90,19 @@ class Reads:
         room = _required_name(room, "room")
         overrides = load_kind_overrides(self._settings.kind_overrides_path)
         home = await self._brand.read_home()
-        if room is not None and _folded(room) not in {_folded(r) for r in home.rooms}:
+        if room is not None and folded(room) not in {folded(r) for r in home.rooms}:
             raise HomeError(
                 errors.UNKNOWN_ROOM,
-                f"No room is named {room!r}. The rooms are: {_listing(home.rooms)}.",
+                f"No room is named {room!r}. The rooms are: {listing(home.rooms)}.",
             )
-        device_names = {_folded(d.name) for d in home.devices}
+        device_names = {folded(d.name) for d in home.devices}
         unmatched = sorted(
             (o.name for key, o in overrides.items() if key not in device_names), key=str.casefold
         )
         shaped = [
-            _device_result(d, overrides.get(_folded(d.name)))
+            _device_result(d, overrides.get(folded(d.name)))
             for d in sorted(home.devices, key=lambda d: (d.room.casefold(), d.name.casefold()))
-            if room is None or _folded(d.room) == _folded(room)
+            if room is None or folded(d.room) == folded(room)
         ]
         return shaped, sorted(home.rooms, key=str.casefold), unmatched
 
@@ -276,9 +276,9 @@ def _resolve(
     """
     candidates = list(panels.panels)
     if panel is not None:
-        candidates = [p for p in panels.panels if _folded(p.name) == _folded(panel)]
+        candidates = [p for p in panels.panels if folded(p.name) == folded(panel)]
         if not candidates:
-            names = _listing(p.name for p in panels.panels)
+            names = listing(p.name for p in panels.panels)
             raise HomeError(
                 errors.UNKNOWN_PANEL, f"No panel is named {panel!r}. The panels are: {names}."
             )
@@ -286,11 +286,9 @@ def _resolve(
             raise HomeError(errors.AMBIGUOUS_NAME, f"More than one panel is named {panel!r}.")
     if circuit is None:
         return candidates[0], None
-    matches = [
-        (p, c) for p in candidates for c in p.circuits if _folded(c.name) == _folded(circuit)
-    ]
+    matches = [(p, c) for p in candidates for c in p.circuits if folded(c.name) == folded(circuit)]
     if not matches:
-        names = _listing(c.name for p in candidates for c in p.circuits)
+        names = listing(c.name for p in candidates for c in p.circuits)
         where = f" in {candidates[0].name}" if panel is not None else ""
         raise HomeError(
             errors.UNKNOWN_CIRCUIT,

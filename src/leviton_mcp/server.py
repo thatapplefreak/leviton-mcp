@@ -1,6 +1,7 @@
 """MCP server for the home, over stdio or authenticated HTTP.
 
-This version only reads: it has no tool that can change a device, a circuit or a panel.
+Five tools read and five change things: commands for lights, fans and appliances, and
+the kind override. No tool can switch a circuit or touch a panel.
 """
 
 from __future__ import annotations
@@ -17,12 +18,15 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import Field
+from pydantic import Field, WithJsonSchema
 
 from leviton_mcp.brand import Brand
+from leviton_mcp.commands import Commands
 from leviton_mcp.config import Settings
 from leviton_mcp.errors import HomeError, translate
+from leviton_mcp.kind_tool import KindTool
 from leviton_mcp.redact import install_log_scrubbing, scrub
+from leviton_mcp.times import Clock, utc_now
 from leviton_mcp.tools import Reads
 
 _LOGGER = logging.getLogger(__name__)
@@ -31,25 +35,50 @@ SERVER_NAME = "leviton"
 TRANSPORTS = ("stdio", "http")
 
 INSTRUCTIONS = """\
-Read-only access to the lights, fans, appliances and electricity use of the owner's
-home, through the My Leviton cloud.
+Access to the lights, fans, appliances and electricity use of the owner's home,
+through the My Leviton cloud.
 
-- Every tool is a read. Nothing in the home can be changed in this version.
+- Five tools read and five change things. `turn_on`, `turn_off`, `set_brightness`
+  and `set_speed` act on real devices in the owner's home: only send a command the
+  owner asked for in this conversation, once.
+- A target is one device by name (with its room if two share a name), or one kind
+  (`light`, `fan`, `appliance`, `open_flame_appliance`) in a room or the whole home.
+  `appliance` includes open-flame appliances; `light` never includes an appliance.
+- Names must match the lists exactly (case is ignored). On a mismatch the error lists
+  the real names: ask the owner which one they meant, and never pick a substitute.
+- A `flame_warning` must always be passed on to the owner.
+- `unconfirmed` is common even when the command worked. The device list follows the
+  cloud and cannot show whether the device changed. Never resend on your own: tell
+  the owner.
+- `refused_offline`: nothing was sent to that device.
+- `COMMAND_LIMIT` means a runaway loop was suspected and nothing was sent: stop and
+  tell the owner.
+- `set_device_kind` changes which kind a device counts as; use it only when the owner
+  asks.
 - Device state is as the cloud last recorded it.
   Offline devices show their last known state.
 - Draw is only as recent as each panel's last reported change.
 - The `12_months` usage view ends with this month. Whether it covers the calendar
   year or the last 12 months is not confirmed: say so if it matters.
 - Circuits that are not metered have no figures of their own: say so, never estimate.
-- Room, panel and circuit names must match the lists exactly (case is ignored). On a
-  mismatch the error lists the real names: ask the owner which one they meant, and
-  never pick a substitute.
-- Errors look like `[CODE] message`. `TWO_FACTOR_REQUIRED`, `AUTH_FAILURE` and
-  `ACCOUNT_LOCKED` need the owner: tell them, and do not retry.
+- Errors look like `[CODE] message`. `TWO_FACTOR_REQUIRED` and `ACCOUNT_LOCKED` need
+  the owner: tell them, and do not retry. `AUTH_FAILURE` after the password was
+  rejected also needs the owner (sign-in is not retried until the server restarts).
+  `AUTH_FAILURE` after a fresh token was rejected, and `RATE_LIMITED`, clear by
+  themselves after 15 minutes: tell the owner, and do not retry before then.
 """
 
 # Reads of the brand's cloud: no side effects.
 _READ = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=True)
+# Commands: every change can be undone by the opposite command, so not destructive; not
+# idempotent, to discourage clients from repeating a call on their own.
+_COMMAND = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True
+)
+# The kind override: changes a file on the host, and reads the cloud to check the name.
+_KIND = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True
+)
 
 RoomName = Annotated[
     str | None, Field(description="A room name from list_devices, case ignored. Omit for all.")
@@ -57,6 +86,18 @@ RoomName = Annotated[
 PanelName = Annotated[str | None, Field(description="A panel name from list_panels, case ignored.")]
 CircuitName = Annotated[
     str | None, Field(description="A circuit name from list_panels, case ignored.")
+]
+DeviceName = Annotated[
+    str | None,
+    Field(description="One device, by its name from list_devices, case ignored."),
+]
+TargetRoom = Annotated[
+    str | None,
+    Field(
+        description="A room name from list_devices, case ignored. With `device`: the room "
+        "of that device, to tell apart two devices with the same name. With `kind`: only "
+        "that room; omit for the whole home."
+    ),
 ]
 
 
@@ -79,17 +120,23 @@ def _guarded[**P, R](fn: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]
             else:
                 _LOGGER.error("Tool %s: failed (%s)", name, type(exc).__name__)
             raise ToolError(str(error)) from None
-        _LOGGER.info("Tool %s: ok", name)
+        detail = getattr(result, "log_detail", "")
+        if detail:  # a command: counts of each outcome, never names
+            _LOGGER.info("Tool %s: ok (%s)", name, detail)
+        else:
+            _LOGGER.info("Tool %s: ok", name)
         return scrub(result)
 
     return wrapper
 
 
-def build_server(brand: Brand, settings: Settings, auth: Any = None) -> FastMCP:
+def build_server(
+    brand: Brand, settings: Settings, auth: Any = None, *, clock: Clock = utc_now
+) -> FastMCP:
     """Build the server over one brand.
 
     *auth* is the OAuth provider for HTTP mode. stdio has no use for one: its
-    security boundary is the process that launched it.
+    security boundary is the process that launched it. *clock* times the command cap.
     """
 
     @asynccontextmanager
@@ -100,6 +147,8 @@ def build_server(brand: Brand, settings: Settings, auth: Any = None) -> FastMCP:
             await brand.close()
 
     reads = Reads(brand, settings)
+    commands = Commands(brand, settings, clock)
+    kinds = KindTool(brand, settings)
     mcp = FastMCP(
         SERVER_NAME,
         instructions=INSTRUCTIONS,
@@ -170,6 +219,100 @@ def build_server(brand: Brand, settings: Settings, auth: Any = None) -> FastMCP:
         change."""
         return await reads.current_draw(panel, circuit)
 
+    @mcp.tool(annotations=_COMMAND)
+    @_guarded
+    async def turn_on(
+        device: DeviceName = None,
+        room: TargetRoom = None,
+        kind: Annotated[
+            Literal["light", "fan", "appliance", "open_flame_appliance"] | None,
+            Field(
+                description="Every device of this kind. `appliance` includes open-flame "
+                "appliances; `light` never includes an appliance."
+            ),
+        ] = None,
+    ) -> dict:
+        """Turns on one device, or every device of one kind in a room or the home.
+        A fan comes on at its last speed. Turning on an open-flame appliance returns a
+        flame warning that you must pass on to the owner. Each device's outcome says
+        whether the device confirmed it."""
+        return await commands.turn_on(device, room, kind)
+
+    @mcp.tool(annotations=_COMMAND)
+    @_guarded
+    async def turn_off(
+        device: DeviceName = None,
+        room: TargetRoom = None,
+        kind: Annotated[
+            Literal["light", "fan", "appliance", "open_flame_appliance"] | None,
+            Field(
+                description="Every device of this kind. `appliance` includes open-flame "
+                "appliances; `light` never includes an appliance."
+            ),
+        ] = None,
+    ) -> dict:
+        """Turns off one device, or every device of one kind in a room or the home.
+        Each device's outcome says whether the device confirmed it."""
+        return await commands.turn_off(device, room, kind)
+
+    @mcp.tool(annotations=_COMMAND)
+    @_guarded
+    async def set_brightness(
+        brightness: Annotated[
+            Any,
+            WithJsonSchema(
+                {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "1 to 100, as the brand's app shows it.",
+                }
+            ),
+        ],
+        device: DeviceName = None,
+        room: TargetRoom = None,
+        kind: Annotated[
+            Literal["light"] | None, Field(description="Every light, in a room or the home.")
+        ] = None,
+    ) -> dict:
+        """Sets the brightness of a dimmable light, or of the lights in a room or the
+        home. A value outside a light's own range is set to the nearest allowed value,
+        and the result says what was set. A light that is off is turned on. Lights that
+        cannot dim are skipped, or refused when named. To turn a light off, use
+        turn_off, not a brightness."""
+        return await commands.set_brightness(device, room, kind, brightness)
+
+    @mcp.tool(annotations=_COMMAND)
+    @_guarded
+    async def set_speed(
+        speed: Literal["low", "medium", "high", "max"],
+        device: DeviceName = None,
+        room: TargetRoom = None,
+        kind: Annotated[
+            Literal["fan"] | None, Field(description="Every fan, in a room or the home.")
+        ] = None,
+    ) -> dict:
+        """Sets the speed of a fan, or of the fans in a room or the home: low, medium,
+        high or max. A fan that is off is turned on at that speed."""
+        return await commands.set_speed(device, room, kind, speed)
+
+    @mcp.tool(annotations=_KIND)
+    @_guarded
+    async def set_device_kind(
+        device: Annotated[str, Field(description="A device name from list_devices, case ignored.")],
+        kind: Annotated[
+            Literal["light", "fan", "appliance", "open_flame_appliance", "no_override"],
+            Field(
+                description="The kind the device should count as, or `no_override` to remove "
+                "its override so that its icon decides again."
+            ),
+        ],
+    ) -> dict:
+        """Changes which kind a device counts as, by setting or removing its kind
+        override, kept on the host. Use it only when the owner asks. The change applies
+        to the very next call. Devices that share the name all take the new kind."""
+        return await kinds.set_device_kind(device, kind)
+
     return mcp
 
 
@@ -195,7 +338,9 @@ def main(argv: list[str] | None = None) -> None:
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
     # The HTTP library logs full request URLs, and the energy URLs carry the token.
-    for name in ("httpx2", "httpcore2", "httpx", "httpcore"):
+    # The websocket library logs every frame at DEBUG, and the sign-in frame holds the
+    # token and the account's email.
+    for name in ("httpx2", "httpcore2", "httpx", "httpcore", "websockets"):
         logging.getLogger(name).setLevel(logging.WARNING)
 
     from leviton_mcp.leviton import connect
@@ -208,7 +353,7 @@ def main(argv: list[str] | None = None) -> None:
     except HomeError as exc:
         _LOGGER.error("%s", exc)
         raise SystemExit(2) from None
-    _LOGGER.info("Transport %s. Reads only.", transport)
+    _LOGGER.info("Transport %s.", transport)
     if transport == "stdio":
         build_server(connect(settings), settings).run(transport="stdio", show_banner=False)
         return

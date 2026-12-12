@@ -2,7 +2,9 @@
 
 Field names follow the confirmed responses in ``research/API.md``. Every name, ID
 and reading here is made up. The fake records every request and fails the test on
-any request that is not on the confirmed list, or that it has no reply for.
+any request that is not on the confirmed list, or that it has no reply for. It
+accepts the one confirmed write, a PATCH of one switch with one allowed field, and
+applies it to its switch records as the real cloud does.
 """
 
 from __future__ import annotations
@@ -10,6 +12,8 @@ from __future__ import annotations
 import copy
 import json
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -38,7 +42,10 @@ ALLOWED = [
     ("GET", r"/api/IotWhems/[^/]+/residentialBreakers"),
     ("GET", r"/api/IotWhems/[^/]+/iotCts"),
     ("GET", r"/api/Residences/getAllEnergyConsumptionFor(Day|Week|Month|Year)"),
+    ("PATCH", r"/api/IotSwitches/[0-9]+"),
 ]
+# The three confirmed switch bodies (spec: exactly one field each).
+SWITCH_BODIES = ({"power": "ON"}, {"power": "OFF"})
 
 
 def login_response(token: str = TOKEN, created: str = "2026-03-09T15:00:00.000Z") -> dict:
@@ -226,6 +233,16 @@ class Sent:
     query: dict[str, str]
     headers: dict[str, str]
     body: Any
+    at: float = field(default_factory=time.monotonic)
+
+
+def is_confirmed_switch_body(body: Any) -> bool:
+    if body in SWITCH_BODIES:
+        return isinstance(body["power"], str)
+    if not isinstance(body, dict) or set(body) != {"brightness"}:
+        return False
+    value = body["brightness"]
+    return type(value) is int and 1 <= value <= 100
 
 
 @dataclass
@@ -266,6 +283,14 @@ class FakeCloud:
     sent: list[Sent] = field(default_factory=list)
     fail: Any = None  # an httpx2 exception class to raise instead of answering
     problems: list[str] = field(default_factory=list)  # unconfirmed or unexpected requests
+    # Per switch ID, the answers to its next PATCHes in order: an HTTP status, an httpx2
+    # exception class to raise, or LOST (applied, but the answer never arrives). Once
+    # used up, a PATCH is answered 200.
+    patch_replies: dict[int, list[Any]] = field(default_factory=dict)
+    # Called with (switch ID, body) when a PATCH is accepted: the fake live connection.
+    on_accepted: list[Callable[[int, dict], None]] = field(default_factory=list)
+    # Every request and live connection event in order, for tests of ordering.
+    timeline: list[tuple] = field(default_factory=list)
 
     def transport(self) -> httpx2.MockTransport:
         return httpx2.MockTransport(self.handle)
@@ -275,6 +300,13 @@ class FakeCloud:
 
     def reads(self) -> list[Sent]:
         return [s for s in self.sent if s.method == "GET"]
+
+    def patches(self) -> list[tuple[int, Any]]:
+        """(switch ID, body) of every PATCH received, in order."""
+        return [(int(s.path.rsplit("/", 1)[1]), s.body) for s in self.sent if s.method == "PATCH"]
+
+    def switch(self, switch_id: int) -> dict:
+        return next(s for s in self.switches if s["id"] == switch_id)
 
     def handle(self, request: httpx2.Request) -> httpx2.Response:
         """Answer one request. A problem is recorded as well as raised: the server turns
@@ -293,6 +325,8 @@ class FakeCloud:
         body = json.loads(request.content) if request.content else None
         query = dict(request.url.params)
         self.sent.append(Sent(method, path, query, dict(request.headers), body))
+        self.timeline.append((method, path) if body is None or method == "POST" else
+                             (method, path, body))  # fmt: skip
         if not is_confirmed(method, path):
             raise AssertionError(f"request outside the confirmed list: {method} {path}")
         if request.url.host != "my.leviton.com" or request.url.scheme != "https":
@@ -310,10 +344,34 @@ class FakeCloud:
 
         token = query.get("access_token") if "EnergyConsumption" in path else None
         token = token or request.headers.get("authorization")
+        if method == "PATCH":
+            return self.patch(request, int(path.rsplit("/", 1)[1]), query, body, token)
         if token not in self.valid_tokens or any(p in path for p in self.refuse_token_for):
-            rejected = {"error": {"statusCode": 401, "code": "AUTHORIZATION_REQUIRED"}}
-            return httpx2.Response(401, json=rejected)
+            return httpx2.Response(401, json=REJECTED)
         return self.answer(path, query)
+
+    def patch(
+        self, request: httpx2.Request, switch_id: int, query: dict, body: Any, token: Any
+    ) -> httpx2.Response:
+        if query or not is_confirmed_switch_body(body):
+            raise AssertionError(f"unconfirmed switch PATCH: query {query}, body {body}")
+        if request.headers.get("content-type") != "application/json":
+            raise AssertionError("a switch PATCH without the JSON content type")
+        replies = self.patch_replies.get(switch_id, [])
+        reply = replies.pop(0) if replies else 200
+        if not isinstance(reply, int) and reply is not LOST:
+            raise reply("canned failure", request=request)
+        if token not in self.valid_tokens:
+            return httpx2.Response(401, json=REJECTED)
+        if reply is not LOST and reply != 200:
+            return httpx2.Response(reply, json={"error": {"statusCode": reply}})
+        record = self.switch(switch_id)
+        record.update(body)
+        for listener in self.on_accepted:
+            listener(switch_id, dict(body))
+        if reply is LOST:
+            raise httpx2.ReadTimeout("canned lost answer", request=request)
+        return ok(record)
 
     def answer(self, path: str, query: dict[str, str]) -> httpx2.Response:
         parts = path.removeprefix("/api/").split("/")
@@ -338,6 +396,10 @@ class FakeCloud:
             source = self.breakers if parts[2] == "residentialBreakers" else self.cts
             return ok(source.get(parts[1], []))
         raise AssertionError(f"no canned reply for {path}")
+
+
+LOST = object()  # a PATCH the cloud applies but never answers
+REJECTED = {"error": {"statusCode": 401, "code": "AUTHORIZATION_REQUIRED"}}
 
 
 def is_confirmed(method: str, path: str) -> bool:

@@ -14,6 +14,8 @@
 - A rejected password, a two-factor request or a locked account stops all further
   sign-in until the server restarts: each attempt could lock the account or make
   Leviton send the owner another code. A rate limit stops sign-in for 15 minutes.
+- A command request is sent once: never retried, and a 401 on it neither signs in
+  nor discards the token.
 - This server never sends a two-factor code.
 """
 
@@ -75,9 +77,19 @@ def load_credentials(
 
 @dataclass(frozen=True)
 class _Token:
-    value: str
+    value: str = field(repr=False)
     user_id: str
     usable_until: datetime | None  # None: use until rejected
+    # The whole login response: the live connection signs in with it.
+    response: Mapping[str, Any] = field(repr=False, default_factory=dict)
+
+
+def _register(token: _Token) -> None:
+    """Scrub the token, and the email the login response carries, from all output."""
+    register_secret(token.value)
+    user = token.response.get("user")
+    if isinstance(user, Mapping) and isinstance(user.get("email"), str):
+        register_secret(user["email"])
 
 
 def _parse_token(data: Any) -> _Token | None:
@@ -93,7 +105,7 @@ def _parse_token(data: Any) -> _Token | None:
             usable_until = created + timedelta(seconds=int(data["ttl"])) - EXPIRY_MARGIN
     except KeyError, TypeError, ValueError, OverflowError:
         usable_until = None
-    return _Token(value, user_id, usable_until)
+    return _Token(value, user_id, usable_until, data)
 
 
 def _login_error(status: int) -> tuple[HomeError, timedelta | None]:
@@ -184,6 +196,25 @@ class MyLevitonSession:
             and self._clock() < self._blocked_until
         )
 
+    async def login_response(self) -> Mapping[str, Any]:
+        """The whole login response of the token in use, for the live connection."""
+        return (await self._current()).response
+
+    async def send_command(
+        self, switch_id: str, body: Mapping[str, Any], time_limit: float
+    ) -> Reply:
+        """Send one confirmed switch PATCH, once. The reply is returned for any status:
+        a 401 here does not sign in, does not discard the token and is not retried,
+        because a command must never be sent twice."""
+        token = await self._current()
+        return await self._http.send(
+            "PATCH",
+            f"/IotSwitches/{switch_id}",
+            token=token.value,
+            body=body,
+            time_limit=time_limit,
+        )
+
     async def _send(
         self, path: str, query: Mapping[str, str] | None, token: str, token_in_query: bool
     ) -> Reply:
@@ -223,7 +254,7 @@ class MyLevitonSession:
         if token is None:
             _LOGGER.warning("The token cache could not be read; it will be replaced")
             return None
-        register_secret(token.value)
+        _register(token)
         return token
 
     async def _sign_in(self) -> _Token:
@@ -257,7 +288,7 @@ class MyLevitonSession:
         if token.usable_until is not None and token.usable_until <= self._clock():
             # A token just issued that already looks expired means the clocks disagree.
             # Use it until it is rejected rather than signing in on every request.
-            token = _Token(token.value, token.user_id, None)
-        register_secret(token.value)
+            token = _Token(token.value, token.user_id, None, token.response)
+        _register(token)
         write_private_file(self._settings.token_path, json.dumps(reply.body))
         return token

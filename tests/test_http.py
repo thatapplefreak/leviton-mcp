@@ -1,6 +1,7 @@
 """HTTP mode and GitHub sign-in, exercised in-process. No socket is opened."""
 
 import dataclasses
+import logging
 import stat
 from contextlib import asynccontextmanager
 
@@ -141,6 +142,14 @@ def test_main_exits_instead_of_serving_http_unprotected(monkeypatch, tmp_path):
     with pytest.raises(SystemExit) as raised:
         main(["--transport", "http"])
     assert raised.value.code == 2
+
+
+def test_main_holds_the_network_libraries_loggers_at_warning(monkeypatch, tmp_path):
+    """At DEBUG they log URLs with the token, and websocket frames: the live connection's
+    sign-in frame holds the token and the account's email."""
+    test_main_exits_instead_of_serving_http_unprotected(monkeypatch, tmp_path)
+    for name in ("httpx2", "httpcore2", "websockets"):
+        assert logging.getLogger(name).level == logging.WARNING, name
 
 
 def test_missing_oauth_secrets_are_a_clean_error(http_settings):

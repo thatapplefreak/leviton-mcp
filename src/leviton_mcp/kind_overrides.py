@@ -8,6 +8,10 @@ Names match device names with case ignored. A missing file means no overrides. T
 file is read again on every call that reports kinds, so hand edits apply at once.
 A broken file, or one others can read or change, is refused rather than half used:
 a typo must not quietly turn a fireplace back into an appliance.
+
+``set_device_kind`` rewrites the whole file through ``save_kind_overrides``: entries
+sorted by name with case ignored, two-space indent. Hand formatting is not kept; the
+content is. It never writes over a file that does not load.
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ from pathlib import Path
 from leviton_mcp import errors
 from leviton_mcp.brand import KINDS, Kind
 from leviton_mcp.errors import HomeError
-from leviton_mcp.private_files import file_problem
+from leviton_mcp.private_files import file_problem, write_private_file
 
 VERSION = 1
 
@@ -91,3 +95,18 @@ def load_kind_overrides(path: Path) -> dict[str, KindOverride]:
             raise _invalid(path, f"two names differ only in case: {name!r}")
         overrides[folded] = KindOverride(name, kind)
     return overrides
+
+
+def save_kind_overrides(path: Path, overrides: list[KindOverride]) -> None:
+    """Write *overrides* as the whole file: mode 0600 in a 0700 directory, atomically.
+
+    Raises ``INTERNAL`` with a fixed message if it cannot be written.
+    """
+    entries = {o.name: o.kind for o in sorted(overrides, key=lambda o: o.name.casefold())}
+    text = json.dumps({"version": VERSION, "overrides": entries}, indent=2, ensure_ascii=False)
+    try:
+        write_private_file(path, text + "\n")
+    except OSError:
+        raise file_problem(
+            errors.INTERNAL, "Kind override file", path, "could not be written."
+        ) from None

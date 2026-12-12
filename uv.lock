@@ -515,6 +515,7 @@ source = { editable = "." }
 dependencies = [
     { name = "fastmcp" },
     { name = "httpx2" },
+    { name = "websockets" },
 ]
 
 [package.dev-dependencies]
@@ -528,6 +529,7 @@ dev = [
 requires-dist = [
     { name = "fastmcp", specifier = ">=4.2.9" },
     { name = "httpx2", specifier = ">=2.18.1" },
+    { name = "websockets", specifier = ">=17.4" },
 ]
 
 [package.metadata.requires-dev]
