@@ -4,7 +4,7 @@ An MCP server that lets the owner's AI assistants control the lights, fans and a
 
 This file is the standing brief for AI coding assistants working in this repository. The rules below are not suggestions. Use the words in `GLOSSARY.md`; decision records are in `docs/adr/`.
 
-**Status:** requirements were agreed with the owner on 2026-12-11. Steps 1 (reads) and 2 (commands) are implemented; steps 3 and 4 are not started. Commands have not been exercised against the real home: they are tested against made-up data only, and the live checks listed in issue #3 have not been run.
+**Status:** requirements were agreed with the owner on 2026-12-11. Steps 1 (reads) and 2 (commands) are implemented; steps 3 and 4 are not started. Commands were run against two real devices on 2026-12-12; since then they report cloud acceptance only (`docs/adr/0004`), and that change has not yet had its live check (issue #5).
 
 ## Scope and build order
 

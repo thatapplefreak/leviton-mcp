@@ -9,8 +9,9 @@ sibling `subaru-mcp`.
 
 - **Commands for lights, fans and appliances.** Turn on and off, set a light's
   brightness, set a fan's speed. No tool can switch a circuit or touch a panel.
-- **Never run against a real device.** This server has never sent a command to a
-  real device. See [Live checks](#live-checks-not-yet-run) before relying on it.
+- **Results say what the cloud accepted.** A command returns as soon as the cloud
+  answers, and reports what the cloud accepted and now records, never that a device
+  changed: nothing the cloud sends shows that.
 - **Brand-neutral tools.** Tools talk about lights, fans, rooms, panels and
   circuits. All Leviton code sits behind one internal interface.
 - **Only confirmed requests.** The server can send only the requests that were
@@ -32,8 +33,8 @@ later.
 
 | | |
 |---|---|
-| Run live | Every read tool, over stdio, against one real account. |
-| Never run live | Every command, and `set_device_kind`. **No command has been sent to a real device by this server.** They were built and tested against made-up data only, using request formats that were confirmed separately during research. The [live checks](#live-checks-not-yet-run) below must be run, on a device the owner names, before these commands are relied on. |
+| Run live | Every read tool, over stdio, against one real account. The commands, on 2026-12-12, against one dimmable light and one fan: the step 2 code, which still waited for each device's own message, through the research script with its guards. |
+| Not yet run live | The current command results, which report cloud acceptance only ([issue #5](../../issues/5)): run on the two devices the owner agreed to, in the [live check](#live-checks) below, before relying on them. `set_device_kind`. |
 | Not yet | HTTP mode against real clients. Two-factor sign-in (the server stops with an error). |
 
 An account with more than one home is refused: no tool takes or returns a brand ID.
@@ -168,7 +169,7 @@ error lists the real names and nothing is substituted.
 
 | Tool | |
 |---|---|
-| `list_devices` | Every device with its room, kind, kind source, online flag and state: on/off, brightness (dimmable lights that are on), speed (fans that are on). Optional `room` and `kind` filters. Also returns the room names and any kind override that matches no device. |
+| `list_devices` | Every device with its room, kind, kind source, online flag and state: on/off, brightness (dimmable lights that are on), speed (fans, also while off: the speed `turn_on` uses). Optional `room` and `kind` filters. Also returns the room names and any kind override that matches no device. |
 | `what_is_on` | Only the devices that are on, in the home or one `room`, and how many devices are offline. |
 | `list_panels` | The panels and their circuits by position, and which circuits are metered. |
 | `usage` | kWh and cost for the whole home, one `panel` or one metered `circuit`, in a `view`: `day` (today by hour, up to now), `7_days`, `30_days` (the days before today), `12_months` (up to 12 months by month, ending with this month; whether that is the calendar year or the 12 months ending this month is not confirmed yet). Cost uses the rate saved in the My Leviton app; without one there are no cost figures. The result says what it covers at the top level: `covers` (`whole_home`, `panel` or `circuit`), and `panel` and `circuit` names when they apply. |
@@ -181,6 +182,11 @@ error lists the real names and nothing is substituted.
 State is what the cloud last recorded. Circuits that are not metered have no
 figures, and the tools say so rather than estimate. Errors look like
 `[CODE] message`.
+
+The cloud sometimes answers a read with a passing 502, 503 or 504. Such a read is
+sent once more after a second; if that is answered the same way, the tool fails
+with `SERVICE_UNAVAILABLE` and says it usually passes within a minute or two. The
+sign-in and command requests are never sent twice.
 
 ### Commands
 
@@ -199,17 +205,40 @@ appliances; `light` never includes an appliance. A target never mixes kinds, and
 there is no whole-home target without a kind.
 
 Every command reads the home fresh, refuses devices the cloud shows offline, sends
-each device its requests, then waits up to 5 seconds for the device's own message.
-Nothing is ever resent. Each device in the result has one outcome:
+each device its requests one device at a time, and returns as soon as the cloud has
+answered the last one. Nothing waits for the device: the cloud records a command as
+soon as it accepts it, and nothing it sends shows whether the device itself acted on
+it ([ADR 0004](docs/adr/0004-report-cloud-acceptance-without-waiting.md)). Nothing is
+ever resent.
+
+What is sent to each device:
+
+- `turn_on` and `turn_off`: one request, power on or off.
+- `set_brightness` and `set_speed`: the brightness (or the speed's level) first. If
+  the cloud's answer shows the device on, nothing more is sent: on the two models
+  tested, that one request records a device that was off as on at the new level. If
+  the answer shows it off, or cannot be read, one "power on" request follows, so a
+  model that behaves differently still gets it. Nothing follows a request the cloud
+  did not accept.
+- A command for the state the cloud already records is still sent, because the
+  record can be out of date.
+
+Each device in the result has one outcome:
 
 | Outcome | |
 |---|---|
-| `confirmed` | The cloud accepted every request, and the device's own message arrived. |
-| `unconfirmed` | Sent, but the device did not confirm. `no_device_message`: its message did not arrive within 5 seconds. `no_live_connection`: the live connection could not be opened. `live_connection_lost`: it closed during the command, before this device's wait ended. `no_answer_from_cloud`: the request reached the network but the cloud did not answer, so whether it was applied is not known; read the device's state before sending another command. `device_reported_different_state`: the device's message contradicted the command. For `no_device_message`, `no_live_connection` and `live_connection_lost` the cloud accepted the command; in testing the device's message was missing for about a third of commands that did work. |
+| `accepted` | The cloud accepted every request sent for the device. `record_differs`: its answer records a different state from the one asked for. `record_not_readable`: its answer could not be read. |
+| `unknown` | A request was sent but the cloud did not answer it (`no_answer_from_cloud`), or answered with an error of its own (`cloud_error`, with the HTTP status). Whether it was applied is not known: read the device's state before sending another command. |
+| `failed` | The cloud refused a request (`cloud_refused` with the HTTP status, `rate_limited`, `sign_in_rejected`), or accepted the brightness or speed and then refused the request to turn the device on (`turned_on_refused`), or that request could not be sent (`turn_on_not_sent`). |
 | `refused_offline` | The cloud shows the device offline; nothing was sent. |
 | `skipped` | The command does not apply to this device in a kind target (`cannot_dim`, `no_speeds`); nothing was sent. |
-| `failed` | The cloud refused a request (`cloud_refused` with the HTTP status, `rate_limited`, `sign_in_rejected`, or `turned_on_refused` when a brightness or speed was stored but turning on was refused), or a brightness or speed was stored but the request to turn the device on could not be sent (`turn_on_not_sent`). |
-| `not_sent` | Nothing was sent to this device: an earlier device hit a rate limit, a rejected sign-in or no answer, so the rest were left alone; or the server could not sign in to send its request (`sign_in_failed`), or could not connect to the cloud at all (`could_not_connect`: nothing was written to the network, so nothing changed, and the rest are left alone too). |
+| `not_sent` | Nothing was sent to this device: an earlier request was rate limited, rejected for its sign-in, unanswered or answered with a server error, so the rest were left alone; or the server could not sign in to send its request (`sign_in_failed`), could not connect to the cloud (`could_not_connect`: nothing changed, and the rest are left alone too), or refused to send it itself (`not_sendable`). |
+
+Each device also shows `before`, its state as the fresh read recorded it, and, when
+the cloud accepted a request for it, `recorded`: the state the cloud's answer
+records (`null` when that answer could not be read). `same_state: true` marks a
+device whose `before` already showed what was asked for. Notes in the result tell
+the assistant how to word each outcome: "accepted by the cloud", never "done".
 
 Turning on an open-flame appliance adds `flame_warning` to the result, whatever the
 outcome, for the assistant to pass on. It never blocks the command, and turning one
@@ -276,22 +305,20 @@ its formatting is not kept.
   device (`/IotSwitches/<number>`, no query) with exactly one of `{"power": "ON"}`, `{"power": "OFF"}` or
   `{"brightness": n}` with n a whole number from 1 to 100. Nothing can reach a panel,
   breaker or circuit, and panels are never put into live mode. No PUT, no DELETE.
-- The live connection (the websocket that carries each device's own message) is
-  opened only while a command runs and closed when it ends. It may send only the
-  sign-in and subscriptions to the devices being sent to; anything else is refused before it is sent.
+- The server opens no websocket at all: nothing in it can, until the always-on
+  connection of step 3 is designed.
 - Nothing is resent: no request goes twice to a device, and no command is repeated
   by the server. Commands are limited by the cap above.
 - Tool results are built from brand-neutral fields only, and a scrubber drops
   identifier keys (IDs, serials, MAC and IP addresses, addresses, coordinates,
   tokens) at any depth as a backstop.
 - The password, email, token (also in energy request URLs) and GitHub client
-  secret are scrubbed from every log line and result. The HTTP and websocket
-  libraries' loggers are held at WARNING: they log full URLs and frames, and the
-  live connection's sign-in frame holds the token and the email.
+  secret are scrubbed from every log line and result. The HTTP libraries' loggers
+  are held at WARNING because they log full URLs; so is the websocket library's,
+  which is installed with FastMCP though this server does not use it.
 - Library exception text is never forwarded. Clients get a fixed message per code.
 - Each tool call and its outcome is logged without arguments. A command's outcome
-  line adds how many devices had each outcome and whether the live connection
-  opened, never names.
+  line adds how many devices had each outcome, never names.
 - Every file the server writes is mode `0600` in a `0700` directory, written
   atomically. A state file others can read is refused.
 
@@ -305,38 +332,63 @@ uv run ruff check . && uv run ruff format --check .
 ```
 
 Tests drive the real MCP tools through FastMCP's in-memory client, with My
-Leviton's HTTP replaced by canned, invented replies and the live connection by a
-fake linked to them. Both record any request or message outside the confirmed list,
-and the test fails at teardown even when the server turned it into an error result. Never put a real device,
-room, panel or circuit name, an ID, a reading, a login or a token in an issue, a
-pull request or a test.
+Leviton's HTTP replaced by canned, invented replies. The fake records any request
+outside the confirmed list, and any request sent twice to one device in a command,
+and the test fails at teardown even when the server turned it into an error result.
+Any attempt to open a websocket fails the test too. Never put a real device, room,
+panel or circuit name, an ID, a reading, a login or a token in an issue, a pull
+request or a test.
 
-## Live checks (not yet run)
+## Live checks
 
-None of these has been run. Each sends a command to a real device, so each waits
-until the owner names the device and the time. Suggested: one dimmable light, one
-light that only turns on and off, and one fan, not an open-flame appliance unless
-the owner chooses to. Results go in `research/API.md`, without home data. The full
-list, with what each check decides, is in the step 2 spec (issue #3).
+What remains to be seen against the real home, from the spec in
+[issue #5](../../issues/5). Results go in `research/API.md`, without home data.
 
-1. **The device's own message.** About ten times per command on each device: does a
-   message without `client_id` arrive within 5 seconds, and how often? Does the
-   cloud's echo always carry `client_id`, and the device's report never?
-2. **A brightness to a dimmable light that is off.** Does it come on, stay off with
-   the value stored, or ignore it? Then turning it on: does it come on at that
-   brightness without a flash at the old one?
-3. **A speed to a fan that is off.** The same questions.
-4. **Brightness at the ends of a light's range.** Does it respond sensibly?
-5. **A command matching the current state** (on to a device already on): accepted,
-   and does the device send its own message?
-6. **A press of the wall control** while subscribed: can its message be told apart
-   from the device's report after a command?
-7. **How current the online flag is** after a device loses power, and after it is back.
-8. **Subscription timing:** without the 1-second pause, is the device's report missed?
-9. **Several commands in quick succession:** any rate limit or refusal?
-10. **The live connection's sign-in with a token this server obtained**, and what a
-    rejected token looks like there.
-11. **A command with an invalid token:** refused with 401, and nothing changes?
+**Settled on 2026-12-12** (one dimmable light and one fan):
+
+- The device's own message arrives only when its signal-strength reading changes, so
+  it cannot show that a command was applied. This led to
+  [ADR 0004](docs/adr/0004-report-cloud-acceptance-without-waiting.md).
+- A brightness to a dimmable light that is off, and a speed to a fan that is off: the
+  cloud records it on at the new level from that one request. What the light or fan
+  physically did was not watched.
+- A brightness at either end of a light's range is accepted and stored (not watched).
+- A request matching the current state is answered 200, with no device message.
+- Subscription timing, and the websocket sign-in with the server's own token: moot,
+  since the server opens no websocket.
+- Ten commands in about 4 seconds drew no rate limit.
+- A command with an invalid token is refused with 401, and nothing changes.
+
+**Still to do** (each needs the owner; not needed before the current commands are
+used):
+
+1. A press of the wall control: what the cloud records and sends (needed by step 3).
+2. How current the online flag is when a device loses power and comes back (the
+   offline refusal relies on it).
+
+What the devices physically do with a brightness sent while off, or with a value at
+the end of the range, needs someone watching; it is not required here.
+
+**A short check of the current command results**, after the code review, on the two
+devices the owner agreed to (the dimmable light and the fan used on 2026-12-12; no
+other device), with the research script and its guards, starting from a state the
+owner accepts and ending in it:
+
+1. Read both with `list_devices` and note their state; the fan's speed must show
+   even if it is off.
+2. Light: `turn_off`; `set_brightness` inside its range (exactly one request,
+   `accepted`, `recorded` on at that value); the same again (one request,
+   `same_state`); `turn_on` (`same_state`, `recorded` brightness unchanged);
+   `turn_off`.
+3. Fan: `turn_off`; `set_speed` to a speed other than its stored one (exactly one
+   request, `accepted`, `recorded` on at that speed); `turn_on` (`same_state`);
+   `turn_off`.
+4. Restore both devices' starting state.
+
+For every call: the requests sent match the spec; the outcome, `before`,
+`recorded`, `same_state` and notes match; `recorded` matches a direct read of the
+record afterwards; no websocket was opened; the call took well under a second
+beyond its reads.
 
 ## API notes
 
