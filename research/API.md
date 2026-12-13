@@ -230,6 +230,8 @@ The per-device `energyConsumptionFor*` endpoints were not needed and remain unex
   connection each time, the cloud's echo arrived 4 times out of 4. A pause after subscribing is not needed for the
   echo. (None of those 4 commands got a device report either way, so its effect on the report is not measured.)
 - Server sends `{"type":"keepalive"}` periodically.
+- ✅ On an idle connection, with nothing changing in the home, the cloud sent a message about once a minute, and the
+  connection stayed open for at least half an hour (2026-12-13).
 - ✅ Updates: `{"type":"notification","notification":{"event":"saved","modelName","modelId","data":{…}}}`
   (`event` can also be `deleted` per the app's code).
 - ✅ One command produces up to two notifications for the switch:

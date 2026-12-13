@@ -11,8 +11,9 @@ sibling `subaru-mcp`.
   brightness, set a fan's speed. No tool can switch a circuit or touch a panel.
 - **History and occupancy.** The HTTP service (or the recorder) stays connected to
   the cloud and records each change it sees, and says when it was not watching.
-  Assistants can read which rooms are occupied. **Not yet run against the real
-  service**: tested against made-up data only.
+  Assistants can read which rooms are occupied. **First run against the real
+  service on 2026-12-13**, while the home was quiet: no real change has been
+  recorded yet.
 - **Results say what the cloud accepted.** A command returns as soon as the cloud
   answers, and reports what the cloud accepted and now records, never that a device
   changed: nothing the cloud sends shows that.
@@ -37,7 +38,8 @@ step 1's reads and step 2's commands. Circuit switching comes later.
 | | |
 |---|---|
 | Run live | Every read tool, over stdio, against one real account. The commands, on 2026-12-12, against one dimmable light and one fan, through the research script with its guards: first the step 2 code, which still waited for each device's own message, then the current code, which reports cloud acceptance only ([issue #5](../../issues/5); see the [live checks](#live-checks) below). |
-| Not yet run live | **The always-on connection, the recorder (`--transport record`), `history` and `occupancy`** ([issue #7](../../issues/7)): they have been tested against made-up data and a fake connection only, and have never connected to the real service. `set_device_kind`. |
+| First run live | **The always-on connection, the recorder (`--transport record`), `history` and `occupancy`** ([issue #7](../../issues/7)): on 2026-12-13 the recorder connected to the real service and was watched for about half an hour, and both tools answered from a separate process while it ran (see the [live checks](#live-checks) below). The home was quiet, so no real change has been recorded yet. |
+| Not yet run live | Recording a real change, the hourly home read, a reconnect and its backoff, the 90-second silence limit, and a renewed token on an open connection: these have run against made-up data and a fake connection only. `set_device_kind`. |
 | Not yet | HTTP mode against real clients. Two-factor sign-in (the server stops with an error). |
 
 An account with more than one home is refused: no tool takes or returns a brand ID.
@@ -103,8 +105,10 @@ command can run `uv run leviton-mcp` the same way.
 
 ### Record the history (record mode)
 
-> **Not yet run.** Nothing here has been run against the real service, and the
-> systemd example has never been installed or started.
+> **First run on 2026-12-13.** The command below was run against the real service
+> and watched for about half an hour, during which the home was quiet, so no real
+> change was recorded (see [Live checks](#live-checks)). The systemd example has
+> never been installed or started.
 
 History is recorded only by a long-running process: the HTTP service, or this mode,
 which keeps the live connection and records the history but serves no tools and
@@ -275,9 +279,11 @@ and no cooldown, and a restart clears it.
 
 ## History and occupancy
 
-> **Not yet run against the real service.** Everything in this section was built and
-> tested against made-up data and a fake live connection only. The live checks it
-> depends on are listed under [Live checks](#live-checks).
+> **First run against the real service on 2026-12-13, while the home was quiet.**
+> The connection, the monitoring window and both tools worked live, but no real change
+> has been recorded yet: what is recorded for a change, where it came from, and the
+> hourly read have run against made-up data and a fake live connection only. The live
+> checks still to do are listed under [Live checks](#live-checks).
 
 **What is recorded.** A *change* is one moment a device's state became different: on,
 off, a new brightness, a new speed, or its room becoming occupied or empty (for the
@@ -418,7 +424,9 @@ its formatting is not kept.
   and backs off. After any failed sign-in the recorder causes no other for 15 minutes.
   Intervals use a monotonic clock, so a step of the wall clock cannot stretch or
   shrink them. A message the connection cannot handle ends it (and the window) rather
-  than leaving a window open without proof. Not yet run against the real service.
+  than leaving a window open without proof. Only the first connection has run against
+  the real service: the reconnects, their backoff, the silence limit and a renewed
+  token have not.
 - Worst cases per hour, from these rules: at most 4 login requests from the recorder
   while sign-in keeps failing (5 in a closed 60-minute span); while connections keep
   failing, 8 attempts in the first hour and 4 an hour after that; in the worst mix (a
@@ -448,7 +456,7 @@ its formatting is not kept.
 ```sh
 uv run leviton-mcp                     # stdio
 uv run leviton-mcp --transport http    # loopback HTTP; needs the settings above
-uv run leviton-mcp --transport record  # the recorder only (not yet run)
+uv run leviton-mcp --transport record  # the recorder only
 uv run pytest        # mocks only; a fixture blocks real network connections
 uv run ruff check . && uv run ruff format --check .
 ```
@@ -515,12 +523,28 @@ stays in the git-ignored `research/samples/`):
   the read straight after the first pass showed a value other than the one just sent
   (cause not established).
 
-**For step 3, the always-on connection** ([issue #7](../../issues/7)). None of these
-has been run, and the connection itself has never been opened to the real service.
-Each is read-only for the server; those marked *owner* need someone in the home:
+**The always-on connection, first run on 2026-12-13** ([issue #7](../../issues/7)):
+the recorder (`--transport record`) was started against the real service, watched for
+about half an hour, then left running.
 
-- L1: leave the recorder connected for a day: how often keepalives arrive, and whether
-  the service closes idle connections (the silence limit is 90 s).
+- It made one connection, which was ready in under a second with every device
+  subscribed. It reused the cached token and sent no login request. There were no
+  reconnects, warnings or errors.
+- The cloud sent a message about once a minute, and the time monitoring is confirmed
+  until advanced with it.
+- Every file it wrote was private to the owner, and the token appeared in none of them.
+- From a separate process, `history` and `occupancy` both answered while the recorder
+  ran, said that another process was recording, and did not disturb it.
+- The home was quiet during the watch, so no change of any kind was recorded.
+
+**Still to do for step 3.** Recording a real change, the hourly home read, a
+reconnect and its backoff, the 90-second silence limit, and what happens when the
+token is renewed have still only run against made-up data. Each check is read-only
+for the server; those marked *owner* need someone in the home:
+
+- L1: leave the recorder connected for a day. Half an hour is done: a message about
+  once a minute, and the idle connection stayed open (the silence limit is 90 s). A
+  full day is not.
 - L2 (owner): does a change from the brand's app, and one from a schedule, carry the
   cloud client marker?
 - L3 (owner): is the marker's value the same for this server's commands and the
