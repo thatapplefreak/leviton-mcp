@@ -87,11 +87,27 @@ One breaker position in a panel and the wiring it feeds, known by the name the o
 _Avoid_: breaker, branch, channel
 
 **Metered circuit**:
-A circuit that measures its own energy use and can be switched off and on remotely. Most circuits are not metered and have no figures of their own.
+A circuit that measures its own energy use. Some metered circuits can also be switched off and on remotely. Most circuits are not metered and have no figures of their own.
 _Avoid_: smart breaker, monitored circuit
 
+**Handle**:
+The lever on a circuit's breaker at the panel, moved by hand. Switching a circuit off remotely does not move it.
+_Avoid_: switch, toggle, breaker position
+
+**Remotely off**:
+A circuit that was switched off through the brand's cloud. Its handle is still on, so it looks on at the panel.
+_Avoid_: tripped, soft off, RemoteOFF
+
+**Off at the panel**:
+A circuit whose handle was moved to off by hand. It cannot be switched on remotely.
+_Avoid_: manual off, ManualOFF
+
+**Tripped**:
+A circuit that a fault has switched off. It has to be reset at the panel before it carries power again.
+_Avoid_: fault state, blown, SoftwareTrip
+
 **Switch-off warning**:
-The notice the server attaches whenever a circuit is switched off, naming the circuit, which the assistant must pass on to the owner. It never blocks the command.
+The notice the server attaches whenever a request to switch a circuit off was sent, naming the circuit, which the assistant must pass on to the owner: power was or may have been cut, the circuit still looks on at its handle, and it is not safe to work on. It never blocks the command.
 _Avoid_: confirmation, guard, lockout
 
 **Whole home**:
