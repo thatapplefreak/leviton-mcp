@@ -21,9 +21,13 @@ from leviton_mcp import errors
 from leviton_mcp.brand import (
     NOT_READABLE,
     Circuit,
+    CircuitOutcome,
+    CircuitReport,
     CommandReport,
     Device,
     DeviceOutcome,
+    Direction,
+    Handle,
     Home,
     Instruction,
     LiveFeed,
@@ -31,6 +35,8 @@ from leviton_mcp.brand import (
     Panel,
     Panels,
     Record,
+    RemoteSwitch,
+    TripCause,
     Usage,
     UsageRow,
     View,
@@ -53,6 +59,36 @@ WHOLE_HOME_USAGE_TYPE = "GRID_POWER"
 
 _POWER_ON = {"power": "ON"}
 
+# A circuit record's handle-and-fault field (``currentState``), compared exactly. Any
+# other value, "undefined" included, is a handle this server does not understand.
+_HANDLES: dict[str, tuple[Handle, TripCause | None]] = {
+    "ManualON": ("on", None),
+    "ManualOFF": ("off", None),
+    "OverloadTrip": ("tripped", "overload"),
+    "ShortCircuitTrip": ("tripped", "short_circuit"),
+    "GFCIFault": ("tripped", "ground_fault"),
+    "SoftwareTrip": ("tripped", "other"),  # its meaning is not established
+    "NotCommunicating": ("not_reporting", None),
+}
+# A circuit record's remote state (``remoteState``), compared exactly.
+_REMOTE_SWITCH: dict[str, RemoteSwitch] = {
+    "RemoteON": "on",
+    "RemoteOFF": "off",
+    "RemotePENDINGON": "pending_on",
+    "RemotePENDINGOFF": "pending_off",
+    "RemoteFAILEDON": "failed_on",
+    "RemoteFAILEDOFF": "failed_off",
+    "RemoteERROR": "error",
+    "RemoteOVERVOLTAGE": "overvoltage",
+    "RemoteOVERVOLTAGEON": "overvoltage",
+    "RemoteOVERVOLTAGEOFF": "overvoltage",
+}
+# The two confirmed circuit requests: one field, always true (research/API.md).
+_CIRCUIT_BODIES: dict[str, dict[str, bool]] = {
+    "off": {"remoteTrip": True},
+    "on": {"remoteOn": True},
+}
+
 
 @dataclass(frozen=True)
 class Timings:
@@ -67,6 +103,11 @@ class Timings:
     close: float = 2.0  # the close handshake, then the socket is dropped
     token_check: float = 60.0  # how often the session's token is compared
     token_check_limit: float = 60.0  # one token check (it may sign in)
+    # The watch after a circuit request: reads of the circuit's panel list.
+    watch_first: float = 1.0  # from the answer (or giving up on one) to the first read
+    watch_between: float = 1.0  # from the end of one read to the next
+    watch_total: float = 25.0  # the whole watch, from the answer; a read in flight is dropped
+    watch_read: float = 5.0  # one read, with its retry and any sign-in
 
 
 @dataclass
@@ -184,12 +225,26 @@ def _circuit(record: dict[str, Any], hub_key: str) -> Circuit:
     )
     poles = _int(record.get("poles"))
     watts = leg_watts = None
+    handle: Handle | None = None
+    trip_cause: TripCause | None = None
+    remote: RemoteSwitch | None = None
+    remote_capable = False
+    switching_key = None
     if metered:
         legs = (_number(record.get("power")), _number(record.get("power2")))
         if legs != (None, None):  # no reading at all is not a reading of 0
             watts = round(sum(leg or 0.0 for leg in legs))
         if poles == 2:
             leg_watts = tuple(None if leg is None else round(leg) for leg in legs)
+        # The second pole's handle field (currentState2) is ignored: empty in every record
+        # seen (live check LC14).
+        handle, trip_cause = _HANDLES.get(_exact(record.get("currentState")), ("unknown", None))
+        remote_capable = record.get("canRemoteOn") is True
+        if remote_capable:
+            remote = _REMOTE_SWITCH.get(_exact(record.get("remoteState")), "unknown")
+            key = record.get("id")
+            if isinstance(key, str) and key.isascii() and key.isalnum():
+                switching_key = key
     return Circuit(
         key=circuit_key(hub_key, position),
         name=_text(record.get("name")) or f"Position {position}",
@@ -199,7 +254,18 @@ def _circuit(record: dict[str, Any], hub_key: str) -> Circuit:
         metered=metered,
         watts=watts,
         leg_watts=leg_watts,
+        handle=handle,
+        trip_cause=trip_cause,
+        remote_capable=remote_capable,
+        remote=remote,
+        locked=record.get("locked") is True,
+        switching_key=switching_key,
     )
+
+
+def _exact(value: Any) -> str:
+    """A brand state value to look up exactly; anything that is not text matches nothing."""
+    return value if isinstance(value, str) else ""
 
 
 def circuit_key(hub_key: str, position: int | str) -> str:
@@ -302,6 +368,25 @@ class _Unsent:
 @dataclass(frozen=True)
 class _Unanswered:
     """A request handed to the network that got no answer."""
+
+
+# Read errors that end a circuit watch at once: more reads would only repeat them.
+_WATCH_ENDING = frozenset(
+    {errors.RATE_LIMITED, errors.AUTH_FAILURE, errors.TWO_FACTOR_REQUIRED, errors.ACCOUNT_LOCKED}
+)
+# What the panel may report instead of the requested state, ending the watch.
+_OTHER_REMOTE = frozenset({"failed_on", "failed_off", "error", "overvoltage"})
+_OTHER_HANDLE = frozenset({"off", "tripped", "not_reporting"})
+_REQUESTED_STATE = {"off": "remotely_off", "on": "on"}
+
+
+@dataclass(frozen=True)
+class _Watch:
+    """What a circuit watch saw: the last usable read, and how it ended."""
+
+    last: Circuit | None
+    ending: Literal["reported", "other", "read_failed", "time_up"]
+    seconds: float
 
 
 class MyLeviton:
@@ -607,6 +692,132 @@ class MyLeviton:
             return _Unanswered()
         self._handed(plan, body)
         return reply
+
+    async def switch_circuit(
+        self,
+        panel: Panel,
+        circuit: Circuit,
+        direction: Direction,
+        before_first_request: Callable[[], None],
+    ) -> CircuitReport:
+        """Send the one confirmed request, never twice, then watch the circuit's record.
+
+        Steps as for a device request: the token as its own step, the client's own guard,
+        the cap, then the request. The answer's body is not used: it still shows the old
+        remote state (live test), so it says nothing about the panel. The watch runs after
+        a 200, after no answer and after any status but a 4xx.
+        """
+        key = circuit.switching_key
+        if key is None or circuit.metered is False or not circuit.remote_capable:
+            raise HomeError(errors.INTERNAL, "Unexpected internal error. See the server log.")
+        body = dict(_CIRCUIT_BODIES[direction])
+        limit = self._timings.request
+
+        def report(
+            outcome: CircuitOutcome,
+            reason: str | None = None,
+            status: int | None = None,
+            watch: _Watch | None = None,
+        ) -> CircuitReport:
+            return CircuitReport(
+                outcome,
+                reason,
+                status,
+                reached_cloud=outcome != "not_sent",
+                after=watch.last if watch else None,
+                watched_seconds=watch.seconds if watch else None,
+                watch_limit=self._timings.watch_total,
+            )
+
+        try:
+            async with asyncio.timeout(limit):
+                token = await self._session.command_token()
+        except (HomeError, TimeoutError) as exc:
+            code = exc.code if isinstance(exc, HomeError) else errors.TIMEOUT
+            _LOGGER.warning("A circuit request was not sent: no token (%s)", code)
+            return report("not_sent", "sign_in_failed")
+        try:
+            self._session.check_circuit_request(key, body)  # the client's own guard
+        except HomeError as exc:
+            _LOGGER.error("A circuit request was not sent: %s", exc.code)
+            return report("not_sent", "not_sendable")
+        before_first_request()
+        reason: str | None = None
+        status: int | None = None
+        try:
+            async with asyncio.timeout(limit):
+                reply = await self._session.send_circuit_request(key, body, token, limit)
+        except NotSent:
+            return report("not_sent", "could_not_connect")
+        except (HomeError, TimeoutError) as exc:
+            if isinstance(exc, HomeError) and exc.code not in _NO_ANSWER:
+                _LOGGER.error("A circuit request was not sent: %s", exc.code)
+                return report("not_sent", "not_sendable")
+            reason = "no_answer_from_cloud"
+        else:
+            if reply.status != 200:
+                status = reply.status
+                _LOGGER.warning("My Leviton answered a circuit request with HTTP %d", status)
+            if status is not None and 400 <= status <= 499:
+                refusal = {401: "sign_in_rejected", 429: "rate_limited"}.get(status)
+                return report("failed", refusal or "cloud_refused", status)
+            if status is not None:
+                reason = "cloud_error" if status >= 500 else "answer_not_understood"
+        watch = await self._watch(panel, key, _REQUESTED_STATE[direction])
+        if watch.ending == "reported":
+            return report("reported", reason, status, watch)
+        if reason is not None:
+            return report("unknown", reason, status, watch)
+        if watch.ending == "other":
+            return report("accepted", "reported_other", None, watch)
+        if watch.ending == "read_failed" or watch.last is None:
+            return report("accepted", "watch_failed", None, watch)
+        return report("accepted", "not_reported", None, watch)
+
+    async def _watch(self, panel: Panel, key: str, requested: str) -> _Watch:
+        """Read the panel's circuit list about once a second until the circuit (found by
+        its key, never by name) shows *requested* or another state the panel reports, a
+        read fails in a way more reads would only repeat, or the time is up."""
+        timings = self._timings
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        last: Circuit | None = None
+        ending: Literal["reported", "other", "read_failed", "time_up"] = "time_up"
+        try:
+            async with asyncio.timeout(timings.watch_total):
+                await asyncio.sleep(timings.watch_first)
+                while True:
+                    seen: Circuit | None = None
+                    try:
+                        async with asyncio.timeout(timings.watch_read):
+                            reply = await self._session.get(
+                                f"/IotWhems/{panel.key}/residentialBreakers"
+                            )
+                        record = next((r for r in _records(reply) if r.get("id") == key), None)
+                        if record is not None:
+                            seen = _circuit(record, panel.key)
+                    except HomeError as exc:
+                        if exc.code in _WATCH_ENDING:
+                            ending = "read_failed"
+                            break
+                    except TimeoutError:
+                        pass  # this read only: the watch goes on
+                    except Exception as exc:  # the request was sent: a result must follow
+                        _LOGGER.error("A circuit watch read failed (%s)", type(exc).__name__)
+                        ending = "read_failed"
+                        break
+                    if seen is not None:
+                        last = seen
+                        if seen.remote_capable and seen.state == requested:
+                            ending = "reported"
+                            break
+                        if seen.remote in _OTHER_REMOTE or seen.handle in _OTHER_HANDLE:
+                            ending = "other"
+                            break
+                    await asyncio.sleep(timings.watch_between)
+        except TimeoutError:
+            pass  # the whole watch's time is up
+        return _Watch(last, ending, round(loop.time() - started, 1))
 
     @staticmethod
     def _handed(plan: _Sending, body: dict[str, Any]) -> None:

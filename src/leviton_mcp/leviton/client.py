@@ -3,16 +3,18 @@
 Every request is checked against the list below before it is handed to the
 transport, and anything else is refused without touching the network. The list
 holds only requests marked confirmed (✅) in ``research/API.md``: the one login
-POST, a handful of GETs, and one write: a PATCH of one switch with exactly one of
-three single-field bodies. No other model can be patched, so this client cannot
-switch a circuit, trip a breaker or put a panel into live mode.
+POST, a handful of GETs, and two writes. A PATCH of one switch with exactly one of
+three single-field bodies, and a PATCH of one circuit with exactly one of two bodies,
+``{"remoteTrip": true}`` or ``{"remoteOn": true}``. Each body is accepted only on its
+own path. No other model can be patched, so this client cannot touch a panel's hub
+(no live mode), a current transformer or the older hub's records.
 """
 
 from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,6 +32,31 @@ _HEADERS = {"Accept": "application/json", "User-Agent": "Mozilla/5.0"}
 
 _ID = r"[A-Za-z0-9_-]+"
 _SWITCH_ID = r"[0-9]+"  # switch IDs are numbers
+CIRCUIT_ID = r"[A-Za-z0-9]+"  # circuit IDs seen are strings of letters and digits
+MIN_BRIGHTNESS, MAX_BRIGHTNESS = 1, 100
+# The two circuit request fields; each is only ever sent with the value true.
+CIRCUIT_FIELDS = frozenset({"remoteTrip", "remoteOn"})
+
+
+def _confirmed_switch_body(body: Any) -> bool:
+    """Exactly one field: power ON or OFF, or a whole-number brightness from 1 to 100."""
+    if not isinstance(body, Mapping) or len(body) != 1:
+        return False
+    ((field, value),) = body.items()
+    if field == "power":
+        return isinstance(value, str) and value in ("ON", "OFF")
+    if field == "brightness":
+        return type(value) is int and MIN_BRIGHTNESS <= value <= MAX_BRIGHTNESS
+    return False
+
+
+def _confirmed_circuit_body(body: Any) -> bool:
+    """Exactly one field, ``remoteTrip`` or ``remoteOn``, whose value is the boolean
+    ``True`` itself: ``1 == True`` in Python, so an equality check would let 1 through."""
+    if not isinstance(body, Mapping) or len(body) != 1:
+        return False
+    ((field, value),) = body.items()
+    return field in CIRCUIT_FIELDS and value is True
 
 
 @dataclass(frozen=True)
@@ -37,10 +64,13 @@ class _Allowed:
     method: str
     path: re.Pattern[str]
     query: frozenset[str]  # exactly these query parameters
+    body: Callable[[Any], bool] | None = None  # a PATCH's body check, tied to its path
 
 
-def _allow(method: str, path: str, *query: str) -> _Allowed:
-    return _Allowed(method, re.compile(path), frozenset(query))
+def _allow(
+    method: str, path: str, *query: str, body: Callable[[Any], bool] | None = None
+) -> _Allowed:
+    return _Allowed(method, re.compile(path), frozenset(query), body)
 
 
 def _energy(view: str, date_parameter: str) -> _Allowed:
@@ -67,11 +97,11 @@ ALLOWED = (
     _energy("Week", "startDay"),
     _energy("Month", "billingDayInMonth"),
     _energy("Year", "billingDayInEndMonth"),
-    _allow("PATCH", rf"/IotSwitches/{_SWITCH_ID}"),
+    _allow("PATCH", rf"/IotSwitches/{_SWITCH_ID}", body=_confirmed_switch_body),
+    _allow("PATCH", rf"/ResidentialBreakers/{CIRCUIT_ID}", body=_confirmed_circuit_body),
 )
 _LOGIN_QUERY = {"include": "user"}
 _LOGIN_BODY_KEYS = frozenset({"email", "password"})
-MIN_BRIGHTNESS, MAX_BRIGHTNESS = 1, 100
 
 
 # Failures that happen before any byte of the request is written: making the
@@ -114,25 +144,17 @@ def check_allowed(
     if rule is None or set(query) != rule.query:
         raise _refuse(method, path)
     if method == "POST":
-        if dict(query) != _LOGIN_QUERY or body is None or set(body) != _LOGIN_BODY_KEYS:
+        if (
+            dict(query) != _LOGIN_QUERY
+            or not isinstance(body, Mapping)
+            or set(body) != _LOGIN_BODY_KEYS
+        ):
             raise _refuse(method, path)
-    elif method == "PATCH":
-        if not _confirmed_switch_body(body):
+    elif rule.body is not None:  # each PATCH body is checked against its own path's rule
+        if not rule.body(body):
             raise _refuse(method, path)
     elif body is not None:
         raise _refuse(method, path)
-
-
-def _confirmed_switch_body(body: Mapping[str, Any] | None) -> bool:
-    """Exactly one field: power ON or OFF, or a whole-number brightness from 1 to 100."""
-    if body is None or len(body) != 1:
-        return False
-    ((field, value),) = body.items()
-    if field == "power":
-        return isinstance(value, str) and value in ("ON", "OFF")
-    if field == "brightness":
-        return type(value) is int and MIN_BRIGHTNESS <= value <= MAX_BRIGHTNESS
-    return False
 
 
 class LevitonHttp:

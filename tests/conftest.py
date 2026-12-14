@@ -25,8 +25,16 @@ from .live import FakeLive
 
 # 15:20 in the invented home's zone (America/Denver, daylight time).
 NOW = datetime(2026, 3, 10, 21, 20, tzinfo=UTC)
-# The timings, shortened so that no test waits seconds.
-FAST = Timings(request=1.0, retry_pause=0.05)
+# The timings, shortened so that no test waits seconds. The circuit watch reads every
+# 0.05 s for at most 0.6 s, each read cut off after 0.25 s.
+FAST = Timings(
+    request=1.0,
+    retry_pause=0.05,
+    watch_first=0.05,
+    watch_between=0.05,
+    watch_total=0.6,
+    watch_read=0.25,
+)
 # The live connection's limits, shortened; silence and the token check are left long
 # unless a test is about them.
 LIVE_FAST = Timings(

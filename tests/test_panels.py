@@ -28,12 +28,16 @@ async def test_list_panels_shows_circuits_by_position_and_which_are_metered(clie
         True,
         True,
     )
+    # Metered circuits also show their state and what can be switched (step 4).
+    switchable = {"state": "on", "handle": "on", "remote": "on", "can_switch": "off"}
     assert house["circuits"] == [
-        {"name": "Heat Pump", "position": 1, "poles": 2, "rated_amps": 30, "metered": True},
-        {"name": "Water Heater", "position": 3, "poles": 1, "rated_amps": 20, "metered": True},
+        {"name": "Heat Pump", "position": 1, "poles": 2, "rated_amps": 30, "metered": True,
+         **switchable},
+        {"name": "Water Heater", "position": 3, "poles": 1, "rated_amps": 20, "metered": True,
+         **switchable},
         {"name": "Dryer", "position": 5, "poles": 2, "rated_amps": 30, "metered": False},
         {"name": "Position 7", "position": 7, "poles": 1, "rated_amps": 15, "metered": False},
-    ]
+    ]  # fmt: skip
     assert barn["name"] == "Barn Panel" and barn["measures_whole_home"] is False
     assert "not metered have no figures" in result["note"]
 

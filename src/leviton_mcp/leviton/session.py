@@ -17,8 +17,8 @@
 - A read answered 502, 503 or 504 (a passing failure of the cloud) is sent once more
   after a short pause. Nothing else is retried that way: not a timeout, a connection
   failure or any other status, and never the login or a command request.
-- A command request is sent once: never retried, and a 401 on it neither signs in
-  nor discards the token.
+- A command request (to a switch or a circuit) is sent once: never retried, and a 401
+  on it neither signs in nor discards the token.
 - This server never sends a two-factor code.
 """
 
@@ -138,6 +138,10 @@ def _switch_path(switch_id: str) -> str:
     return f"/IotSwitches/{switch_id}"
 
 
+def _circuit_path(circuit_id: str) -> str:
+    return f"/ResidentialBreakers/{circuit_id}"
+
+
 class MyLevitonSession:
     def __init__(
         self,
@@ -249,6 +253,24 @@ class MyLevitonSession:
         return await self._http.send(
             "PATCH",
             _switch_path(switch_id),
+            token=token,
+            body=body,
+            time_limit=time_limit,
+        )
+
+    def check_circuit_request(self, circuit_id: str, body: Mapping[str, Any]) -> None:
+        """Raise ``INTERNAL`` unless the client would send this circuit request: the same
+        check ``send_circuit_request`` makes, run on its own before anything counts."""
+        check_allowed("PATCH", _circuit_path(circuit_id), {}, body)
+
+    async def send_circuit_request(
+        self, circuit_id: str, body: Mapping[str, Any], token: str, time_limit: float
+    ) -> Reply:
+        """Send one confirmed circuit PATCH, once, with *token*, as ``send_command``: a 401
+        here does not sign in, does not discard the token and is not retried."""
+        return await self._http.send(
+            "PATCH",
+            _circuit_path(circuit_id),
             token=token,
             body=body,
             time_limit=time_limit,

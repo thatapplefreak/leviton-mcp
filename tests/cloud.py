@@ -3,10 +3,13 @@
 Field names follow the confirmed responses in ``research/API.md``. Every name, ID
 and reading here is made up. The fake records every request and fails the test on
 any request that is not on the confirmed list, or that it has no reply for. It
-accepts the one confirmed write, a PATCH of one switch with one allowed field, and
-applies it to its switch records as the real cloud does: a brightness to a switch that
-is off records it on at that level (confirmed on the models tested), unless a test
-says the switch leaves it off. The answer is the whole updated switch record.
+accepts the confirmed writes: a PATCH of one switch with one allowed field, applied to
+its switch records as the real cloud does (a brightness to a switch that is off records
+it on at that level, confirmed on the models tested, unless a test says the switch
+leaves it off), answered with the whole updated switch record; and the two circuit
+PATCHes, answered with the whole circuit record with the request flag set and the remote
+state unchanged, after which a scripted panel report changes the record when the panel's
+circuit list is read.
 """
 
 from __future__ import annotations
@@ -46,9 +49,12 @@ ALLOWED = [
     ("GET", r"/api/IotWhems/[^/]+/iotCts"),
     ("GET", r"/api/Residences/getAllEnergyConsumptionFor(Day|Week|Month|Year)"),
     ("PATCH", r"/api/IotSwitches/[0-9]+"),
+    ("PATCH", r"/api/ResidentialBreakers/[A-Za-z0-9]+"),
 ]
 # The three confirmed switch bodies (spec: exactly one field each).
 SWITCH_BODIES = ({"power": "ON"}, {"power": "OFF"})
+# The two confirmed circuit bodies: one field each, always the JSON boolean true.
+CIRCUIT_FIELDS = {"remoteTrip": "RemoteON", "remoteOn": "RemoteOFF"}  # field: state it needs
 
 
 def login_response(token: str = TOKEN, created: str = "2026-03-09T15:00:00.000Z") -> dict:
@@ -142,7 +148,15 @@ def breaker(
     power: int | None,
     power2: int | None,
     hub: str,
+    *,
+    remote_capable: bool = True,
+    handle: str = "ManualON",
+    remote: str = "RemoteON",
+    locked: bool = False,
 ) -> dict:
+    """A circuit record. A smart model gets the remote fields (remote-capable unless said
+    otherwise); an ordinary position (model ``NONE-…``) gets nulls, as seen."""
+    smart = not model.startswith("NONE-")
     return {
         "id": breaker_id,
         "name": name,
@@ -157,6 +171,14 @@ def breaker(
         "iotWhemId": hub,
         "serialNumber": f"SN-{breaker_id}",
         "lastUpdated": "2026-01-01T00:00:00.000Z",
+        "canRemoteOn": remote_capable if smart else None,
+        "currentState": handle if smart else None,
+        "currentState2": "" if smart else None,
+        "currentStatePrev": None,
+        "remoteState": remote if smart else None,
+        "remoteTrip": False if smart else None,
+        "remoteOn": False if smart else None,
+        "locked": locked,
     }
 
 
@@ -172,13 +194,13 @@ def hubs() -> list[dict]:
 def breakers() -> dict[str, list[dict]]:
     return {
         HOUSE_HUB: [
-            breaker("b-11", "Water Heater", "LB120-DST", 3, 1, 20, 4, 0, HOUSE_HUB),
-            breaker("b-10", "Heat Pump", "LB230-GST", 1, 2, 30, 1510, 1490, HOUSE_HUB),
-            breaker("b-12", "Dryer", "NONE-2", 5, 2, 30, 77, 12, HOUSE_HUB),  # stray numbers
-            breaker("b-13", "", "NONE-1", 7, 1, 15, None, None, HOUSE_HUB),
+            breaker("b11", "Water Heater", "LB120-DST", 3, 1, 20, 4, 0, HOUSE_HUB),
+            breaker("b10", "Heat Pump", "LB230-GST", 1, 2, 30, 1510, 1490, HOUSE_HUB),
+            breaker("b12", "Dryer", "NONE-2", 5, 2, 30, 77, 12, HOUSE_HUB),  # stray numbers
+            breaker("b13", "", "NONE-1", 7, 1, 15, None, None, HOUSE_HUB),
         ],
         BARN_HUB: [
-            breaker("b-20", "Well Pump", "LB120-DST", 2, 1, 20, 640, None, BARN_HUB),
+            breaker("b20", "Well Pump", "LB120-DST", 2, 1, 20, 640, None, BARN_HUB),
         ],
     }
 
@@ -254,6 +276,37 @@ class Sent:
     at: float = field(default_factory=time.monotonic)
 
 
+def is_confirmed_circuit_body(body: Any) -> bool:
+    """Exactly one field, ``remoteTrip`` or ``remoteOn``, whose value is the JSON boolean
+    true (checked by identity: 1 and "true" are not it)."""
+    if not isinstance(body, dict) or len(body) != 1:
+        return False
+    ((name, value),) = body.items()
+    return name in CIRCUIT_FIELDS and value is True
+
+
+@dataclass
+class PanelReport:
+    """How the fake panel reports after an accepted circuit PATCH, counted in reads of the
+    circuit's panel list made after it. By default the second read shows the requested
+    state (the first still shows the old one, as in the live test), and the request flag
+    is reset."""
+
+    after: int = 2  # the read on which the panel reports
+    never: bool = False  # the panel never reports
+    pending: bool = False  # the reads before then show the remote switch pending
+    remote: str | None = None  # report this remote value instead of the requested one
+    handle: str | None = None  # report this handle value instead (remote unchanged)
+    missing: bool = False  # the circuit is missing from every read after the request
+
+
+@dataclass(frozen=True)
+class AppliedThen:
+    """A circuit PATCH the cloud applies, then answers with *status*."""
+
+    status: int
+
+
 def is_confirmed_switch_body(body: Any) -> bool:
     if body in SWITCH_BODIES:
         return isinstance(body["power"], str)
@@ -325,6 +378,15 @@ class FakeCloud:
     # Called with (switch ID, the fields the cloud changed) when a PATCH is applied: the
     # fake live connection sends the cloud's echo from here.
     on_accepted: list[Callable[[int, dict], None]] = field(default_factory=list)
+    # Per circuit ID, the answers to its next PATCHes, as for switches, plus
+    # ``AppliedThen(status)``. Once used up, a PATCH is applied and answered 200.
+    circuit_patch_replies: dict[str, list[Any]] = field(default_factory=dict)
+    # Per circuit ID, how the panel reports after an accepted PATCH (default: PanelReport()).
+    panel_reports: dict[str, PanelReport] = field(default_factory=dict)
+    # A circuit PATCH was received since the last read of the home's panel list.
+    _circuit_patched: bool = False
+    # Reports still to come: circuit ID -> (the field sent, the report, reads so far).
+    _reporting: dict[str, tuple[str, PanelReport, int]] = field(default_factory=dict)
 
     def transport(self) -> httpx2.MockTransport:
         return httpx2.MockTransport(self.handle_async)
@@ -350,11 +412,32 @@ class FakeCloud:
         return [s for s in self.sent if s.method == "GET"]
 
     def patches(self) -> list[tuple[int, Any]]:
-        """(switch ID, body) of every PATCH received, in order."""
-        return [(int(s.path.rsplit("/", 1)[1]), s.body) for s in self.sent if s.method == "PATCH"]
+        """(switch ID, body) of every switch PATCH received, in order."""
+        return [
+            (int(s.path.rsplit("/", 1)[1]), s.body)
+            for s in self.sent
+            if s.method == "PATCH" and "/IotSwitches/" in s.path
+        ]
+
+    def circuit_patches(self) -> list[tuple[str, Any]]:
+        """(circuit ID, body) of every circuit PATCH received, in order."""
+        return [
+            (s.path.rsplit("/", 1)[1], s.body)
+            for s in self.sent
+            if s.method == "PATCH" and "/ResidentialBreakers/" in s.path
+        ]
 
     def switch(self, switch_id: int) -> dict:
         return next(s for s in self.switches if s["id"] == switch_id)
+
+    def circuit(self, circuit_id: str) -> dict:
+        return next(b for records in self.breakers.values() for b in records
+                    if b["id"] == circuit_id)  # fmt: skip
+
+    def hub_of(self, circuit_id: str) -> dict:
+        hub = next(h for h, records in self.breakers.items()
+                   if any(b["id"] == circuit_id for b in records))  # fmt: skip
+        return next(h for h in self.hubs if h["id"] == hub)
 
     def handle(self, request: httpx2.Request) -> httpx2.Response:
         """Answer one request. A problem is recorded as well as raised: the server turns
@@ -382,6 +465,8 @@ class FakeCloud:
             raise AssertionError(f"request to an unexpected host: {request.url.host}")
         if method == "GET" and path.endswith("/iotSwitches"):
             self._patched.clear()  # a command starts with this read
+        if method == "GET" and path.endswith("/iotWhems"):
+            self._circuit_patched = False  # a circuit command starts with this read
         if method == "GET" and self.get_replies.get(path):
             reply = self.get_replies[path].pop(0)
             if reply is HANG:
@@ -409,6 +494,8 @@ class FakeCloud:
 
         token = query.get("access_token") if "EnergyConsumption" in path else None
         token = token or request.headers.get("authorization")
+        if method == "PATCH" and "/ResidentialBreakers/" in path:
+            return self.patch_circuit(request, path.rsplit("/", 1)[1], query, body, token)
         if method == "PATCH":
             return self.patch(request, int(path.rsplit("/", 1)[1]), query, body, token)
         if token not in self.valid_tokens or any(p in path for p in self.refuse_token_for):
@@ -454,6 +541,92 @@ class FakeCloud:
             return httpx2.Response(200, json=answer)
         return ok(record)
 
+    def patch_circuit(
+        self, request: httpx2.Request, circuit_id: str, query: dict, body: Any, token: Any
+    ) -> httpx2.Response:
+        """One of the two confirmed circuit PATCHes, only to a circuit the app would offer
+        the control for, and only once between reads of the home's panel list."""
+        if query or not is_confirmed_circuit_body(body):
+            raise AssertionError(f"unconfirmed circuit PATCH: query {query}, body {body}")
+        if request.headers.get("content-type") != "application/json":
+            raise AssertionError("a circuit PATCH without the JSON content type")
+        try:
+            record = self.circuit(circuit_id)
+        except StopIteration:
+            raise AssertionError("a circuit PATCH to an unknown circuit") from None
+        ((sent_field, _),) = body.items()
+        problems = {
+            "is not metered": record["model"].startswith("NONE-"),
+            "is not remote-capable": record.get("canRemoteOn") is not True,
+            "is locked": record.get("locked") is True,
+            "is on an offline panel": self.hub_of(circuit_id).get("connected") is not True,
+            "is not on at its handle": record.get("currentState") != "ManualON",
+            "is not in the state the request needs": (
+                record.get("remoteState") != CIRCUIT_FIELDS[sent_field]
+            ),
+        }
+        for problem, found in problems.items():
+            if found:
+                raise AssertionError(f"a circuit PATCH to a circuit that {problem}")
+        if self._circuit_patched:
+            raise AssertionError("a second circuit PATCH without a fresh read of the panels")
+        self._circuit_patched = True
+        replies = self.circuit_patch_replies.get(circuit_id, [])
+        reply = replies.pop(0) if replies else 200
+        if reply is HANG or reply is CONNECT_HANG:
+            return reply
+        if isinstance(reply, type) and issubclass(reply, Exception):
+            raise reply("canned failure", request=request)
+        if token not in self.valid_tokens:
+            return httpx2.Response(401, json=REJECTED)
+        if isinstance(reply, int) and reply != 200:
+            return httpx2.Response(reply, json={"error": {"statusCode": reply}})
+        record[sent_field] = True  # the request flag; the remote state waits for the panel
+        report = self.panel_reports.get(circuit_id, PanelReport())
+        self._reporting[circuit_id] = (sent_field, report, 0)
+        if reply is LOST:
+            raise httpx2.ReadTimeout("canned lost answer", request=request)
+        if isinstance(reply, AppliedThen):
+            return httpx2.Response(reply.status, json={"error": {"statusCode": reply.status}})
+        if isinstance(reply, Answered):
+            answer = reply.body(copy.deepcopy(record))
+            if isinstance(answer, bytes):
+                return httpx2.Response(200, content=answer)
+            return httpx2.Response(200, json=answer)
+        return ok(record)
+
+    def _circuit_list(self, hub: str) -> list[dict]:
+        """The panel's circuit list as it reads now: each pending report moves on by one
+        read, and is applied on its read."""
+        records = self.breakers.get(hub, [])
+        missing = set()
+        for circuit_id, (sent_field, report, reads) in list(self._reporting.items()):
+            record = next((b for b in records if b["id"] == circuit_id), None)
+            if record is None:
+                continue
+            reads += 1
+            self._reporting[circuit_id] = (sent_field, report, reads)
+            if report.missing:
+                missing.add(circuit_id)
+            if report.never:
+                continue
+            if reads < report.after:
+                if report.pending:
+                    record["remoteState"] = (
+                        "RemotePENDINGOFF" if sent_field == "remoteTrip" else "RemotePENDINGON"
+                    )
+                continue
+            record[sent_field] = False
+            if report.handle is not None:
+                record["currentState"] = report.handle
+            elif report.remote is not None:
+                record["remoteState"] = report.remote
+            else:
+                record["remoteState"] = "RemoteOFF" if sent_field == "remoteTrip" else "RemoteON"
+            if not report.missing:
+                del self._reporting[circuit_id]
+        return [b for b in records if b["id"] not in missing]
+
     def answer(self, path: str, query: dict[str, str]) -> httpx2.Response:
         parts = path.removeprefix("/api/").split("/")
         if parts[0] == "Person":
@@ -475,9 +648,10 @@ class FakeCloud:
                 "iotWhems": self.hubs,
             }
             return ok(listing[parts[2]])
+        if parts[0] == "IotWhems" and parts[2] == "residentialBreakers":
+            return ok(self._circuit_list(parts[1]))
         if parts[0] == "IotWhems":
-            source = self.breakers if parts[2] == "residentialBreakers" else self.cts
-            return ok(source.get(parts[1], []))
+            return ok(self.cts.get(parts[1], []))
         raise AssertionError(f"no canned reply for {path}")
 
 

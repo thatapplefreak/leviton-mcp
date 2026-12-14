@@ -1,7 +1,9 @@
 """MCP server for the home, over stdio or authenticated HTTP, and the recorder.
 
-Seven tools read and five change things: commands for lights, fans and appliances, and
-the kind override. No tool can switch a circuit or touch a panel.
+Seven tools read and seven change things: commands for lights, fans and appliances, the
+kind override, and two tools that switch one named metered circuit off or on, each with
+exactly one confirmed request and then a bounded watch for the panel's report. Nothing is
+ever sent to a panel's hub.
 
 The HTTP service records the history (when it holds the recorder lock), and so does the
 ``record`` mode, which serves no tools and opens no listener. A stdio process never
@@ -28,6 +30,8 @@ from mcp.types import ToolAnnotations
 from pydantic import Field, WithJsonSchema
 
 from leviton_mcp.brand import Brand
+from leviton_mcp.circuit_commands import CircuitCommands
+from leviton_mcp.command_cap import CommandCap
 from leviton_mcp.commands import Commands
 from leviton_mcp.config import Settings
 from leviton_mcp.errors import HomeError, translate
@@ -47,7 +51,7 @@ INSTRUCTIONS = """\
 Access to the lights, fans, appliances and electricity use of the owner's home,
 through the My Leviton cloud.
 
-- Seven tools read and five change things. `turn_on`, `turn_off`, `set_brightness`
+- Seven tools read and seven change things. `turn_on`, `turn_off`, `set_brightness`
   and `set_speed` act on real devices in the owner's home: only send a command the
   owner asked for in this conversation, once.
 - A target is one device by name (with its room if two share a name), or one kind
@@ -93,6 +97,24 @@ through the My Leviton cloud.
   themselves after 15 minutes: tell the owner, and do not retry before then.
 - `SERVICE_UNAVAILABLE` after "a server error twice" is usually brief: tell the
   owner; a read may be tried again later.
+- `switch_off_circuit` and `switch_on_circuit` switch one metered circuit in the owner's
+  electrical panel, by its name from `list_panels` (with its panel if two panels share
+  the name). Only send one when the owner asked for that circuit in this conversation,
+  once. Nothing switches several circuits or a whole panel.
+- Always pass on a `switch_off_warning`. A circuit switched off this way still looks on
+  at its handle in the panel: never describe it as safe to work on.
+- Switching off the circuit that feeds this server, the home's internet connection or
+  the panel's link to the cloud would leave the server unable to switch it back on. The
+  server does not know what a circuit feeds and does not refuse: mention it to the
+  owner when it may apply.
+- `reported`: the panel itself reported the new state. `accepted`: the cloud accepted
+  the request but the panel had not reported the new state, or reported another; say
+  exactly that. `unknown`, `failed` and `not_sent` mean what they mean for devices.
+- A circuit that is `off_at_panel` or `tripped` can only be switched on or reset at the
+  panel by a person.
+- Circuit states in `list_panels`: `on`, `remotely_off`, `off_at_panel`, `tripped`,
+  `not_reporting`, `unknown` (see `state_note`).
+- Never resend a circuit command on your own, whatever the outcome.
 """
 
 # Reads of the brand's cloud: no side effects.
@@ -101,6 +123,11 @@ _READ = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hi
 # idempotent, to discourage clients from repeating a call on their own.
 _COMMAND = ToolAnnotations(
     read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True
+)
+# Circuit commands: a switch-off may not be reversible remotely (it can cut this server
+# off) and a switch-on re-energises whatever is on the circuit, so both are destructive.
+_CIRCUIT = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True
 )
 # The history: reads files on the host only, never the cloud.
 _HISTORY = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
@@ -119,6 +146,16 @@ CircuitName = Annotated[
 DeviceName = Annotated[
     str | None,
     Field(description="One device, by its name from list_devices, case ignored."),
+]
+SwitchedCircuit = Annotated[
+    str, Field(description="One circuit, by its name from list_panels, case ignored.")
+]
+SwitchedPanel = Annotated[
+    str | None,
+    Field(
+        description="The panel the circuit is in, case ignored; needed only when two panels "
+        "have a circuit of that name."
+    ),
 ]
 TargetRoom = Annotated[
     str | None,
@@ -203,7 +240,10 @@ def build_server(
                 await brand.close()
 
     reads = Reads(brand, settings)
-    commands = Commands(brand, settings, clock)
+    # One lock and one cap for every command, device or circuit.
+    command_lock, cap = asyncio.Lock(), CommandCap(clock)
+    commands = Commands(brand, settings, clock, lock=command_lock, cap=cap)
+    circuits = CircuitCommands(brand, command_lock, cap)
     kinds = KindTool(brand, settings)
     history_tools = HistoryTools(brand, settings, clock, recorder)
     mcp = FastMCP(
@@ -245,7 +285,9 @@ def build_server(
     @_guarded
     async def list_panels() -> dict:
         """The electrical panels and their circuits by name and position, showing which
-        circuits are metered. Circuits that are not metered have no figures."""
+        circuits are metered. Circuits that are not metered have no figures. For metered
+        circuits, whether each is on, remotely off, off at the panel or tripped, and
+        whether it can be switched remotely now."""
         return await reads.list_panels()
 
     @mcp.tool(annotations=_READ)
@@ -434,6 +476,34 @@ def build_server(
         override, kept on the host. Use it only when the owner asks. The change applies
         to the very next call. Devices that share the name all take the new kind."""
         return await kinds.set_device_kind(device, kind)
+
+    @mcp.tool(annotations=_CIRCUIT)
+    @_guarded
+    async def switch_off_circuit(circuit: SwitchedCircuit, panel: SwitchedPanel = None) -> dict:
+        """Switches off one metered circuit in the owner's electrical panel, named exactly
+        as in list_panels. This cuts power to everything on that circuit, which this server
+        cannot know. The result carries a switch-off warning that you must pass on to the
+        owner. A circuit switched off this way still shows on at its handle in the panel
+        and must not be treated as safe to work on. Switching off the circuit that feeds
+        the machine this server runs on, the home's internet connection or the panel's own
+        link to the cloud would cut this server off, so it could not switch the circuit
+        back on: this is not refused, so mention it to the owner when it may apply.
+        The server waits up to about 25 seconds for the panel to report, and the outcome
+        says whether the panel reported the circuit off or only the cloud accepted the
+        request. This tool has not yet been run against the real service."""
+        return await circuits.switch_off_circuit(circuit, panel)
+
+    @mcp.tool(annotations=_CIRCUIT)
+    @_guarded
+    async def switch_on_circuit(circuit: SwitchedCircuit, panel: SwitchedPanel = None) -> dict:
+        """Switches on one metered circuit that is remotely off, named exactly as in
+        list_panels. This restores power to everything on that circuit. A circuit that is
+        off at its handle or tripped cannot be switched on remotely: it has to be switched
+        on or reset at the panel by a person. The server waits up to about 25 seconds for
+        the panel to report, and the outcome says whether the panel reported the circuit on
+        or only the cloud accepted the request. This tool has not yet been run against the
+        real service."""
+        return await circuits.switch_on_circuit(circuit, panel)
 
     return mcp
 

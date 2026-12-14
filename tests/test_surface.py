@@ -50,7 +50,17 @@ COMMAND_TOOLS = {
     "set_brightness": {"device", "room", "kind", "brightness"},
     "set_speed": {"device", "room", "kind", "speed"},
 }
-TOOLS = READ_TOOLS | HISTORY_TOOL | COMMAND_TOOLS | {"set_device_kind": {"device", "kind"}}
+CIRCUIT_TOOLS = {
+    "switch_off_circuit": {"circuit", "panel"},
+    "switch_on_circuit": {"circuit", "panel"},
+}
+TOOLS = (
+    READ_TOOLS
+    | HISTORY_TOOL
+    | COMMAND_TOOLS
+    | CIRCUIT_TOOLS
+    | {"set_device_kind": {"device", "kind"}}
+)
 CHANGE_WORDS = ("set", "turn", "switch", "toggle", "update", "delete", "control", "command",
                 "write", "patch", "bandwidth", "trip", "brighten")  # fmt: skip
 
@@ -91,9 +101,9 @@ async def run_every_tool(client) -> list:
     return [await call(client, name, **arguments) for name, arguments in calls]
 
 
-async def test_exactly_the_twelve_tools_exist(client):
+async def test_exactly_the_fourteen_tools_exist(client):
     tools = await client.list_tools()
-    assert {t.name for t in tools} == set(TOOLS)
+    assert {t.name for t in tools} == set(TOOLS) and len(tools) == 14
 
 
 async def test_the_read_tools_are_annotated_as_reads(client):
@@ -123,17 +133,30 @@ async def test_the_tools_that_change_things_are_annotated_so(client):
             continue
         hints = tool.annotations
         assert hints.read_only_hint is False, tool.name
-        assert hints.destructive_hint is False, tool.name
+        # Only the circuit tools are destructive (step 4).
+        assert hints.destructive_hint is (tool.name in CIRCUIT_TOOLS), tool.name
         assert hints.open_world_hint is True, tool.name
         # Commands are not idempotent, to discourage repeating a call; the kind override is.
         assert hints.idempotent_hint is (tool.name == "set_device_kind"), tool.name
+
+
+# list_panels describes circuit states and whether a circuit can be switched (step 4): a
+# description of state, not an offer to change it.
+LIST_PANELS_STATES = (
+    "For metered circuits, whether each is on, remotely off, off at the panel or tripped, "
+    "and whether it can be switched remotely now."
+)
 
 
 async def test_no_read_tool_offers_to_change_anything(client):
     for tool in await client.list_tools():
         if tool.name not in READ_TOOLS and tool.name not in HISTORY_TOOL:
             continue
-        words = tool.name.split("_") + tool.description.lower().replace(",", " ").split()
+        description = " ".join(tool.description.split())
+        if tool.name == "list_panels":
+            assert LIST_PANELS_STATES in description
+            description = description.replace(LIST_PANELS_STATES, "")
+        words = tool.name.split("_") + description.lower().replace(",", " ").split()
         words = [w for w in words if w.strip(".:;") not in COMMAND_TOOLS]  # a mention only
         assert not any(word.startswith(CHANGE_WORDS) for word in words), tool.name
 
@@ -181,6 +204,57 @@ async def test_the_command_descriptions_say_what_clients_must_know(client):
     )
 
 
+async def test_the_circuit_tools_take_one_circuit_and_an_optional_panel(client):
+    tools = {t.name: t for t in await client.list_tools()}
+    for name in CIRCUIT_TOOLS:
+        schema = tools[name].input_schema
+        assert schema["required"] == ["circuit"], name
+        circuit, panel = schema["properties"]["circuit"], schema["properties"]["panel"]
+        assert circuit["type"] == "string"
+        assert circuit["description"] == (
+            "One circuit, by its name from list_panels, case ignored."
+        )
+        assert panel["description"] == (
+            "The panel the circuit is in, case ignored; needed only when two panels have a "
+            "circuit of that name."
+        )
+        assert {o.get("type") for o in panel["anyOf"]} == {"string", "null"}
+        hints = tools[name].annotations
+        assert (hints.read_only_hint, hints.destructive_hint, hints.idempotent_hint,
+                hints.open_world_hint) == (False, True, False, True), name  # fmt: skip
+
+
+async def test_the_circuit_descriptions_say_what_clients_must_know(client):
+    tools = {t.name: " ".join(t.description.split()) for t in await client.list_tools()}
+    off, on = tools["switch_off_circuit"], tools["switch_on_circuit"]
+    for phrase in (
+        "Switches off one metered circuit",
+        "named exactly",
+        "cuts power to everything on that circuit, which this server cannot know",
+        "switch-off warning that you must pass on to the owner",
+        "still shows on at its handle in the panel and must not be treated as safe to work on",
+        "Switching off the circuit that feeds the machine this server runs on, the home's "
+        "internet connection or the panel's own link to the cloud would cut this server off, "
+        "so it could not switch the circuit back on: this is not refused, so mention it to "
+        "the owner when it may apply.",
+        "The server waits up to about 25 seconds for the panel to report, and the outcome says "
+        "whether the panel reported the circuit off or only the cloud accepted the request.",
+        "has not yet been run against the real service",
+    ):
+        assert phrase in off, phrase
+    for phrase in (
+        "Switches on one metered circuit that is remotely off",
+        "restores power to everything on that circuit",
+        "A circuit that is off at its handle or tripped cannot be switched on remotely: it has "
+        "to be switched on or reset at the panel",
+        "The server waits up to about 25 seconds for the panel to report, and the outcome says "
+        "whether the panel reported the circuit on or only the cloud accepted the request.",
+        "has not yet been run against the real service",
+    ):
+        assert phrase in on, phrase
+    assert "warning" not in on
+
+
 async def test_no_input_is_a_brand_id(client):
     for tool in await client.list_tools():
         properties = set(tool.input_schema.get("properties", {}))
@@ -197,7 +271,7 @@ async def test_tool_names_and_descriptions_are_brand_neutral(client):
 async def test_the_server_instructions_say_what_clients_must_know():
     text = " ".join(INSTRUCTIONS.split())
     for phrase in (
-        "Seven tools read and five change things",
+        "Seven tools read and seven change things",
         "`history` lists recorded changes and the monitoring windows for the period. Changes "
         "during a gap are missing: say so, and never say nothing happened when part of the "
         "period was not monitored. Pass `source`/`via` on as described by the result's notes.",
@@ -240,6 +314,34 @@ async def test_the_server_instructions_say_what_clients_must_know():
         assert phrase in text, phrase
     for gone in ("unconfirmed", "no_device_message", "live connection", "confirmed it"):
         assert gone not in text, gone
+
+
+CIRCUIT_INSTRUCTIONS = (
+    "`switch_off_circuit` and `switch_on_circuit` switch one metered circuit in the owner's "
+    "electrical panel, by its name from `list_panels` (with its panel if two panels share the "
+    "name). Only send one when the owner asked for that circuit in this conversation, once. "
+    "Nothing switches several circuits or a whole panel.",
+    "Always pass on a `switch_off_warning`. A circuit switched off this way still looks on at "
+    "its handle in the panel: never describe it as safe to work on.",
+    "Switching off the circuit that feeds this server, the home's internet connection or the "
+    "panel's link to the cloud would leave the server unable to switch it back on. The server "
+    "does not know what a circuit feeds and does not refuse: mention it to the owner when it "
+    "may apply.",
+    "`reported`: the panel itself reported the new state. `accepted`: the cloud accepted the "
+    "request but the panel had not reported the new state, or reported another; say exactly "
+    "that. `unknown`, `failed` and `not_sent` mean what they mean for devices.",
+    "A circuit that is `off_at_panel` or `tripped` can only be switched on or reset at the "
+    "panel by a person.",
+    "Circuit states in `list_panels`: `on`, `remotely_off`, `off_at_panel`, `tripped`, "
+    "`not_reporting`, `unknown` (see `state_note`).",
+    "Never resend a circuit command on your own, whatever the outcome.",
+)
+
+
+async def test_the_server_instructions_say_how_to_word_circuit_outcomes():
+    text = " ".join(INSTRUCTIONS.split())
+    for phrase in CIRCUIT_INSTRUCTIONS:
+        assert phrase in text, phrase
 
 
 async def test_no_result_contains_an_identifier_or_a_secret(cloud, settings, client):
@@ -314,6 +416,43 @@ async def test_only_the_login_post_and_the_confirmed_gets_are_sent(cloud, settin
         ("PATCH", "/IotWhems/1000_AAAA_0001", {}, {"bandwidth": 1}),
         ("PATCH", "/ResidentialBreakers/b-10", {}, {"remoteTrip": True}),
         ("PATCH", "/ResidentialBreakers/b-10", {}, {"remoteOn": True}),
+        # Circuit requests: only the two bodies, each a single JSON true (step 4).
+        ("PATCH", "/ResidentialBreakers/b10", {}, {"remoteTrip": False}),
+        ("PATCH", "/ResidentialBreakers/b10", {}, {"remoteOn": False}),
+        ("PATCH", "/ResidentialBreakers/b10", {}, {"remoteTrip": 1}),
+        ("PATCH", "/ResidentialBreakers/b10", {}, {"remoteOn": 1.0}),
+        ("PATCH", "/ResidentialBreakers/b10", {}, {"remoteTrip": "true"}),
+        ("PATCH", "/ResidentialBreakers/b10", {}, {"remoteTrip": None}),
+        ("PATCH", "/ResidentialBreakers/b10", {}, {"remoteTrip": True, "remoteOn": True}),
+        ("PATCH", "/ResidentialBreakers/b10", {}, {"remoteTrip": True, "name": "x"}),
+        ("PATCH", "/ResidentialBreakers/b10", {}, {"remoteState": "RemoteOFF"}),
+        ("PATCH", "/ResidentialBreakers/b10", {}, {"locked": False}),
+        ("PATCH", "/ResidentialBreakers/b10", {}, {"blinkLED": True}),
+        ("PATCH", "/ResidentialBreakers/b10", {}, {}),
+        ("PATCH", "/ResidentialBreakers/b10", {}, None),
+        ("PATCH", "/ResidentialBreakers/b10", {}, [{"remoteTrip": True}]),
+        ("PATCH", "/ResidentialBreakers/b10", {}, {"power": "OFF"}),  # a switch body
+        ("PATCH", "/IotSwitches/1", {}, {"remoteTrip": True}),  # a circuit body
+        ("PATCH", "/IotSwitches/1", {}, {"remoteOn": True}),
+        ("PATCH", "/ResidentialBreakers/b10", {"filter": "x"}, {"remoteTrip": True}),
+        ("PATCH", "/ResidentialBreakers/b10", {"access_token": "x"}, {"remoteOn": True}),
+        ("PATCH", "/ResidentialBreakers/b/10", {}, {"remoteTrip": True}),
+        ("PATCH", "/ResidentialBreakers/b.10", {}, {"remoteTrip": True}),
+        ("PATCH", "/ResidentialBreakers/b_10", {}, {"remoteTrip": True}),
+        ("PATCH", "/ResidentialBreakers/", {}, {"remoteTrip": True}),
+        ("PATCH", "/ResidentialBreakers/b10/x", {}, {"remoteTrip": True}),
+        ("PATCH", "/ResidentialBreakers/b١0", {}, {"remoteTrip": True}),  # not ASCII
+        ("PATCH", "/IotWhems/1000_AAAA_0001", {}, {"remoteTrip": True}),
+        ("PATCH", "/IotWhems/1000_AAAA_0001", {}, {"bandwidth": 0}),
+        ("PATCH", "/IotWhemS/1000AAAA0001", {}, {"remoteOn": True}),
+        ("PATCH", "/ResidentialBreakerPanels/1", {}, {"remoteTrip": True}),
+        ("PATCH", "/IotCts/31", {}, {"remoteTrip": True}),
+        ("GET", "/ResidentialBreakers/b10", {}, None),
+        ("PUT", "/ResidentialBreakers/b10", {}, {"remoteTrip": True}),
+        ("DELETE", "/ResidentialBreakers/b10", {}, None),
+        ("POST", "/ResidentialBreakers/b10", {}, {"remoteTrip": True}),
+        ("POST", "/ResidentialBreakers/b10/remoteTrip", {}, None),
+        ("POST", "/Person/login", {"include": "user"}, [{"email": "a", "password": "b"}]),
         ("PATCH", "/IotCts/31", {}, {"power": "ON"}),
         ("PATCH", "/ResidentialBreakerPanels/1", {}, {"power": "OFF"}),
         ("PUT", "/IotSwitches/1", {}, {"power": "ON"}),
@@ -365,6 +504,31 @@ async def test_the_client_sends_the_confirmed_switch_patch(body):
     assert json.loads(request.content) == body
     assert request.headers["content-type"] == "application/json"
     assert request.headers["authorization"] == TOKEN
+    await client.close()
+
+
+@pytest.mark.parametrize("body", [{"remoteTrip": True}, {"remoteOn": True}])
+@pytest.mark.parametrize("circuit_id", ["b10", "B7x9QZ", "0123456789abcdef"])
+async def test_the_client_sends_the_two_confirmed_circuit_patches(body, circuit_id):
+    sent = []
+
+    def answer(request):
+        sent.append(request)
+        return httpx2.Response(200, json={})
+
+    client = LevitonHttp(httpx2.MockTransport(answer))
+    reply = await client.send("PATCH", f"/ResidentialBreakers/{circuit_id}", token=TOKEN, body=body)
+    assert reply.status == 200
+    (request,) = sent
+    assert request.method == "PATCH"
+    assert request.url.path == f"/api/ResidentialBreakers/{circuit_id}"
+    assert request.url.query == b""
+    assert request.content in (b'{"remoteTrip":true}', b'{"remoteOn":true}')
+    assert json.loads(request.content) == body
+    assert request.headers["content-type"] == "application/json"
+    assert request.headers["authorization"] == TOKEN  # raw, no "Bearer"
+    assert request.headers["accept"] == "application/json"
+    assert request.headers["user-agent"] == "Mozilla/5.0"
     await client.close()
 
 

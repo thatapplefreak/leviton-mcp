@@ -149,13 +149,22 @@ Planner = Callable[[Device, Kind], tuple[Instruction | None, DeviceOutcome | Non
 
 
 class Commands:
-    """The four command tools, over one brand. One command runs at a time."""
+    """The four device command tools, over one brand. One command runs at a time."""
 
-    def __init__(self, brand: Brand, settings: Settings, clock: Clock) -> None:
+    def __init__(
+        self,
+        brand: Brand,
+        settings: Settings,
+        clock: Clock,
+        *,
+        lock: asyncio.Lock | None = None,
+        cap: CommandCap | None = None,
+    ) -> None:
+        """*lock* and *cap* are shared with the circuit commands when given."""
         self._brand = brand
         self._settings = settings
-        self._lock = asyncio.Lock()
-        self._cap = CommandCap(clock)
+        self._lock = lock or asyncio.Lock()
+        self._cap = cap or CommandCap(clock)
 
     async def turn_on(
         self, device: str | None, room: str | None, kind: str | None

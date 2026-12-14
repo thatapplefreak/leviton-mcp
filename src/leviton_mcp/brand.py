@@ -24,6 +24,18 @@ Control = Literal["on_off", "dimmer", "fan_speeds"]
 Speed = Literal["low", "medium", "high", "max"]
 View = Literal["day", "7_days", "30_days", "12_months"]
 Outcome = Literal["accepted", "unknown", "refused_offline", "skipped", "failed", "not_sent"]
+# A circuit's handle at the panel, as the panel reports it.
+Handle = Literal["on", "off", "tripped", "not_reporting", "unknown"]
+TripCause = Literal["overload", "short_circuit", "ground_fault", "other"]
+# A remote-capable circuit's remote switch, as the panel reports it.
+RemoteSwitch = Literal[
+    "on", "off", "pending_on", "pending_off", "failed_on", "failed_off", "error",
+    "overvoltage", "unknown",
+]  # fmt: skip
+# A metered circuit's state, derived from its handle and its remote switch.
+CircuitState = Literal["on", "remotely_off", "off_at_panel", "tripped", "not_reporting", "unknown"]
+Direction = Literal["off", "on"]
+CircuitOutcome = Literal["reported", "accepted", "unknown", "failed", "not_sent"]
 
 
 @dataclass(frozen=True)
@@ -66,6 +78,33 @@ class Circuit:
     # Metered circuits only: the sum of the legs, one missing leg as 0; None with no reading.
     watts: int | None
     leg_watts: tuple[int | None, ...] | None = None  # metered circuits with two poles
+    # Metered circuits only (None otherwise): the handle, and why it tripped.
+    handle: Handle | None = None
+    trip_cause: TripCause | None = None
+    # True only for a metered circuit the cloud offers for remote switching.
+    remote_capable: bool = False
+    remote: RemoteSwitch | None = None  # remote-capable circuits only
+    locked: bool = False  # the cloud marks the circuit locked (meaning not established)
+    # Opaque: what the brand switches the circuit by. Remote-capable circuits only, and
+    # only when the brand's id is usable; never shown to clients.
+    switching_key: str | None = None
+
+    @property
+    def state(self) -> CircuitState | None:
+        """The circuit's state from its handle and remote switch; None when not metered."""
+        if not self.metered or self.handle is None:
+            return None
+        if self.handle == "tripped":
+            return "tripped"
+        if self.handle == "off":
+            return "off_at_panel"
+        if self.handle in ("not_reporting", "unknown"):
+            return self.handle
+        if not self.remote_capable or self.remote == "on":
+            return "on"
+        if self.remote == "off":
+            return "remotely_off"
+        return "unknown"
 
 
 @dataclass(frozen=True)
@@ -164,6 +203,19 @@ class CommandReport:
     stopped_by: str | None = None
 
 
+@dataclass(frozen=True)
+class CircuitReport:
+    """What became of one circuit command."""
+
+    outcome: CircuitOutcome
+    reason: str | None = None
+    http_status: int | None = None  # the cloud's answer, when a status caused the reason
+    reached_cloud: bool = False  # the request was handed to the network
+    after: Circuit | None = None  # the circuit as the last usable watch read showed it
+    watched_seconds: float | None = None  # None when there was no watch
+    watch_limit: float = 0.0  # seconds: how long a watch may run, as configured
+
+
 # Why a live feed, and so a monitoring window, ended.
 EndReason = Literal[
     "connection_lost",
@@ -251,7 +303,7 @@ class LiveFeed(Protocol):
 
 
 class Brand(Protocol):
-    """A brand's cloud: reads, one command operation, and the live feed."""
+    """A brand's cloud: reads, the device and circuit commands, and the live feed."""
 
     async def read_home(self) -> Home:
         """The rooms and the devices, read fresh."""
@@ -280,6 +332,25 @@ class Brand(Protocol):
         to the network (the command cap counts the command then). Devices refused
         offline or skipped are never passed in. Raises ``HomeError`` only before anything
         is sent; from then on every failure is an outcome.
+        """
+        ...
+
+    async def switch_circuit(
+        self,
+        panel: Panel,
+        circuit: Circuit,
+        direction: Direction,
+        before_first_request: Callable[[], None],
+    ) -> CircuitReport:
+        """Send *circuit* (from a fresh read of *panel*) the one request that switches it
+        *direction*, never twice, then read its panel's circuits about once a second, for a
+        bounded time, until the panel reports the requested state or another one.
+
+        Eligibility is decided by the caller. *before_first_request* is called just before
+        the request is handed to the network (the command cap counts it then). Nothing is
+        journaled and nothing uses the live feed. Raises ``HomeError`` only before
+        anything is sent (``INTERNAL`` for a circuit without a switching key); from then
+        on every failure is an outcome.
         """
         ...
 

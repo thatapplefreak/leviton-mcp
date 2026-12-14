@@ -13,6 +13,7 @@ from typing import Any
 
 from leviton_mcp import errors
 from leviton_mcp.brand import Brand, Circuit, Device, Kind, Panel, Panels, Record, UsageRow, View
+from leviton_mcp.circuit_states import CIRCUIT_STATE_NOTE, state_record, switching_now
 from leviton_mcp.config import Settings
 from leviton_mcp.errors import HomeError
 from leviton_mcp.kind_overrides import load_kind_overrides
@@ -145,19 +146,13 @@ class Reads:
                     "online": p.online,
                     "measures_whole_home": p.measures_whole_home,
                     "circuits": [
-                        {
-                            "name": c.name,
-                            "position": c.position,
-                            "poles": c.poles,
-                            "rated_amps": c.rated_amps,
-                            "metered": c.metered,
-                        }
-                        for c in sorted(p.circuits, key=lambda c: c.position)
+                        _circuit_result(p, c) for c in sorted(p.circuits, key=lambda c: c.position)
                     ],
                 }
                 for p in panels.panels
             ],
             "note": NOT_METERED_NOTE,
+            "state_note": CIRCUIT_STATE_NOTE,
         }
 
     async def usage(self, view: View, panel: str | None, circuit: str | None) -> dict[str, Any]:
@@ -252,6 +247,23 @@ def _device_result(device: Device, override: Any) -> dict[str, Any]:
     if device.control == "dimmer" and device.brightness_range is not None:
         low, high = device.brightness_range
         result["brightness_range"] = {"min": low, "max": high}
+    return result
+
+
+def _circuit_result(panel: Panel, circuit: Circuit) -> dict[str, Any]:
+    """One circuit in list_panels: a metered circuit also shows its state record and
+    whether a circuit tool would send a request for it now."""
+    result: dict[str, Any] = {
+        "name": circuit.name,
+        "position": circuit.position,
+        "poles": circuit.poles,
+        "rated_amps": circuit.rated_amps,
+        "metered": circuit.metered,
+    }
+    state = state_record(circuit)
+    if state is not None:
+        result.update(state)
+        result.update(switching_now(panel, circuit))
     return result
 
 
