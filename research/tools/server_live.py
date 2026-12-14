@@ -61,33 +61,58 @@ Circuit mode (live check LC1 of issue #9; never run without the owner's agreemen
 that circuit, at that time):
 
   uv run python research/tools/server_live.py --out research/samples/<new folder> \
-      --circuit <circuit name> [--panel <panel name>] [--circuit-limit 2] \
+      --circuit <circuit name> [--panel <panel name>] [--circuit-limit <n>] \
       [--max-minutes 10] [--dry-run] '<calls>'
 
-for example '[["list_panels", {}], ["switch_off_circuit", {"circuit": "<name>"}],
-["list_panels", {}], ["switch_on_circuit", {"circuit": "<name>"}], ["list_panels", {}]]'.
+LC1 is one run, on a circuit that is on at the start:
+
+  '[["list_panels", {}], ["switch_off_circuit", {"circuit": "<name>"}],
+    ["list_panels", {}], ["switch_off_circuit", {"circuit": "<name>"}],
+    ["switch_on_circuit", {"circuit": "<name>"}], ["list_panels", {}]]'
 
 - It refuses to start, sending nothing, unless <new folder> is new and inside
   research/samples/, every call is a read or switch_off_circuit / switch_on_circuit
   naming exactly that circuit (and that panel, when --panel is given) with no other
-  argument, and the server's own read finds exactly one circuit of that exact name
-  (case kept) that the panel offers for remote switching. Device commands,
-  set_device_kind and --light/--fan/--room are refused in this mode.
+  argument, no direction is asked for three times in a row, and the brand's own read
+  finds exactly one circuit of that exact name (case kept) that the panel offers for
+  remote switching and whose state it can read. Device commands, set_device_kind and
+  --light/--fan/--room are refused in this mode. Its state at the start is recorded.
+- A circuit command in the same direction as the circuit command before it is a repeat
+  (the second switch_off_circuit above): the circuit should already be in that state,
+  so it must end not_sent, and any PATCH for it is refused.
 - Guards on every request the server sends: no method but GET and PATCH; a PATCH only to
   that one circuit, only with ``{"remoteTrip": true}`` or ``{"remoteOn": true}`` (the
   JSON boolean true, nothing else), only after the server's own fresh read of that
-  circuit's panel in the same call showed that exact name, at most one per call, and at
-  most ``--circuit-limit`` in the run (default 2: one off, one on). Any other request is
+  circuit's panel in the same call showed that exact name, never in the same direction
+  as the PATCH before it, at most one per call, and at most ``--circuit-limit`` in the
+  run (default: the number of circuit commands in the calls). Any other request is
   refused before the network, which the server sees as "could not connect". Any
   websocket is refused and logged.
 - Before and after each call the circuit's panel list is read directly (GET only) and
   the circuit's record is logged to <new folder>/run.jsonl.
-- Nothing is restored: switching a circuit back on is a write the owner asks for, so the
-  calls must end with the circuit as the owner wants it. The last line is
-  ``CIRCUIT <name>: <state>`` from a final read, with a warning line before it when the
-  circuit is left remotely off. Exit status: 0 when every call ran, 2 when the run
-  stopped early (a refused request, Ctrl-C, SIGTERM or --max-minutes), 1 when it
-  refused to start.
+- The run stops at once, sending nothing more, after a circuit command whose outcome is
+  neither ``reported`` nor ``not_sent`` (the panel did not report the asked state, the
+  answer was missing or refused, or the tool failed), after a repeat that did not end
+  not_sent, after any refused request, on Ctrl-C (SIGINT) or SIGTERM, and after
+  --max-minutes.
+- Nothing is sent to put the circuit back: switching it is the owner's call. After the
+  calls, when any request went out, the circuit is read every 5 s for 30 s, so that a
+  report the panel sends late is seen. The last line then compares it with the start:
+
+    CIRCUIT <name>: as it started (<state>)
+    CIRCUIT <name>: as it started (<state>); the run stopped early, check the log
+    CIRCUIT <name>: NOT as it started: it was <state> and is now <state>. Switch it on
+      (or off) from the brand's app, and confirm it at the panel.
+    CIRCUIT <name>: state NOT known (it was <state> at the start). Check it in the
+      brand's app and at the panel.
+
+  A ``WARNING`` line comes before it when the circuit is left remotely off: its handle
+  still shows on, and it must not be treated as safe to work on.
+- ``--dry-run`` sends no PATCH (the server sees "could not connect"). The circuit then
+  never changes, so a run with a repeat stops at the repeat, which would send.
+- Exit status: 0 when every call ran and the circuit is as it started; 2 when the run
+  stopped early and the circuit is as it started (check the log); 1 when it refused to
+  start, or the circuit is not as it started, or its state is not known.
 """
 
 from __future__ import annotations
@@ -97,6 +122,7 @@ import asyncio
 import contextlib
 import importlib
 import json
+import math
 import os
 import shutil
 import signal
@@ -111,12 +137,10 @@ from typing import Any
 import httpx2
 from fastmcp import Client
 
-from leviton_mcp.brand import Circuit, Panel
 from leviton_mcp.circuit_states import state_record
 from leviton_mcp.config import Settings
 from leviton_mcp.leviton import connect
 from leviton_mcp.leviton.adapter import Timings
-from leviton_mcp.leviton.adapter import _circuit as circuit_from_record
 from leviton_mcp.redact import install_log_scrubbing, register_secret
 from leviton_mcp.server import build_server
 
@@ -132,8 +156,9 @@ RETRY_WAIT = 5.0
 COMMANDS = {"turn_on", "turn_off", "set_brightness", "set_speed"}
 READS = {"list_devices", "what_is_on", "list_panels", "usage", "current_draw"}
 CIRCUIT_COMMANDS = {"switch_off_circuit", "switch_on_circuit"}
-CIRCUIT_LIMIT = 2  # circuit PATCHes in one run: one off and one on
-CIRCUIT_BODIES = ({"remoteTrip": True}, {"remoteOn": True})
+FIELD_DIRECTION = {"remoteTrip": "off", "remoteOn": "on"}  # the two circuit bodies' fields
+CIRCUIT_SETTLE = 30.0  # seconds the circuit is read after the calls, for a late report
+CIRCUIT_SETTLE_EVERY = 5.0
 
 
 class Stop(Exception):
@@ -675,8 +700,8 @@ def parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--circuit-limit",
         type=int,
-        default=CIRCUIT_LIMIT,
-        help="circuit mode: circuit PATCHes in the run",
+        default=None,
+        help="circuit mode: circuit PATCHes in the run (default: the circuit commands listed)",
     )
     parser.add_argument(
         "--max-minutes", type=float, default=MAX_MINUTES, help="time for the calls"
@@ -700,6 +725,15 @@ def parse(argv: list[str]) -> argparse.Namespace:
 # --- circuit mode ------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class CircuitCall:
+    tool: str
+    arguments: dict[str, Any]
+    # The same direction as the circuit command before it: the circuit should already be
+    # in that state, so it must send nothing (outcome not_sent).
+    repeat: bool = False
+
+
 class CircuitHarness:
     """The guards and the log of a circuit-mode run, on one named circuit."""
 
@@ -709,7 +743,7 @@ class CircuitHarness:
         name: str,
         panel: str | None,
         *,
-        limit: int = CIRCUIT_LIMIT,
+        limit: int,
         dry_run: bool = False,
         echo: Callable[[str], None] = print,
     ) -> None:
@@ -722,6 +756,8 @@ class CircuitHarness:
         self.hub = ""  # its panel's id
         self.sent = 0  # circuit PATCHes passed on in this run
         self.sent_in_call = 0
+        self.last_direction: str | None = None  # of the last PATCH passed on
+        self.expect_nothing_sent = False  # the current call is a repeat
         self.names_seen: dict[str, Any] = {}  # from the server's own read in this call
         self.events: list[dict[str, Any]] = []
         self.refused: str | None = None
@@ -732,15 +768,22 @@ class CircuitHarness:
         with (self.out / "run.jsonl").open("a") as f:
             f.write(json.dumps(record, default=str) + "\n")
 
-    def new_call(self) -> None:
+    def new_call(self, call: CircuitCall | None = None) -> None:
         self.names_seen = {}
         self.events = []
         self.sent_in_call = 0
+        self.expect_nothing_sent = call is not None and call.repeat
 
     def refuse(self, reason: str) -> None:
         self.refused = self.refused or reason
         self.log(kind="guard-refused", reason=reason)
         self.echo(f"   GUARD REFUSED: {reason}")
+
+    def check_method(self, method: str) -> None:
+        """Only GET and PATCH ever pass. Raises Refused."""
+        if method not in ("GET", "PATCH"):
+            self.refuse(f"{method} refused")
+            raise Refused(f"{method} refused")
 
     def check_command(self, path: str, content: bytes) -> dict[str, Any]:
         """A PATCH the server is about to send. Returns its body; raises Refused."""
@@ -753,10 +796,15 @@ class CircuitHarness:
             if not (
                 isinstance(body, dict)
                 and len(body) == 1
-                and next(iter(body)) in ("remoteTrip", "remoteOn")
+                and next(iter(body)) in FIELD_DIRECTION
                 and next(iter(body.values())) is True
             ):
                 raise Stop(f"a PATCH body that is not allowed: {body}")
+            direction = FIELD_DIRECTION[next(iter(body))]
+            if self.expect_nothing_sent:
+                raise Stop("a PATCH for a call expected to send nothing")
+            if direction == self.last_direction:
+                raise Stop(f"a second switch-{direction} PATCH in a row")
             if self.sent_in_call >= 1:
                 raise Stop("a second circuit PATCH in one call")
             if self.sent >= self.limit:
@@ -766,6 +814,7 @@ class CircuitHarness:
             raise Refused(str(exc)) from None
         self.sent += 1
         self.sent_in_call += 1
+        self.last_direction = direction
         return body
 
     async def read(self, raw: httpx2.AsyncClient, token: str) -> dict[str, Any]:
@@ -788,7 +837,8 @@ class CircuitHarness:
 
 
 class CircuitGuardTransport(httpx2.AsyncBaseTransport):
-    """Every request the server sends in circuit mode passes here first."""
+    """Every request the server, or the harness's own reads through the brand, send in
+    circuit mode passes here first."""
 
     def __init__(self, harness: CircuitHarness, inner: httpx2.AsyncBaseTransport) -> None:
         self.h = harness
@@ -796,6 +846,7 @@ class CircuitGuardTransport(httpx2.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         method, path = request.method, request.url.path
+        self.h.check_method(method)
         body = None
         if method == "PATCH":
             body = self.h.check_command(path, request.content)
@@ -803,9 +854,6 @@ class CircuitGuardTransport(httpx2.AsyncBaseTransport):
                 self.h.log(kind="dry-run", body=body)
                 self.h.echo(f"   DRY RUN: not sent {body}")
                 raise Refused("dry run")
-        elif method != "GET":
-            self.h.refuse(f"{method} refused")
-            raise Refused(f"{method} refused")
         started = time.time()
         response = await self.inner.handle_async_request(request)
         raw = await response.aread()
@@ -838,14 +886,15 @@ class CircuitGuardTransport(httpx2.AsyncBaseTransport):
         return httpx2.Response(response.status_code, headers=headers, content=raw, request=request)
 
 
-def check_circuit_calls(
-    calls: Any, name: str, panel: str | None
-) -> list[tuple[str, dict[str, Any]]]:
-    """The calls, if every one is a read or a circuit command naming exactly the circuit."""
+def check_circuit_calls(calls: Any, name: str, panel: str | None) -> list[CircuitCall]:
+    """The calls, if every one is a read or a circuit command naming exactly the circuit,
+    and no direction is asked for three times in a row. A circuit command in the same
+    direction as the one before it is a repeat: it must send nothing."""
     if not isinstance(calls, list):
         raise Stop("the calls must be a JSON list")
     wanted = {"circuit": name} if panel is None else {"circuit": name, "panel": panel}
-    checked = []
+    checked: list[CircuitCall] = []
+    previous: CircuitCall | None = None  # the last circuit command
     for call in calls:
         if not (isinstance(call, list) and len(call) == 2 and isinstance(call[1], dict)):
             raise Stop("each call must be [tool, {arguments}]")
@@ -853,9 +902,15 @@ def check_circuit_calls(
         if tool in CIRCUIT_COMMANDS:
             if arguments != wanted:
                 raise Stop(f"{tool} must name exactly the circuit, and nothing else")
-        elif tool not in READS:
+            repeat = previous is not None and previous.tool == tool
+            if repeat and previous is not None and previous.repeat:
+                raise Stop(f"{tool} three times in a row")
+            checked.append(CircuitCall(tool, arguments, repeat))
+            previous = checked[-1]
+        elif tool in READS:
+            checked.append(CircuitCall(tool, arguments))
+        else:
             raise Stop(f"{tool} is not allowed in circuit mode")
-        checked.append((tool, arguments))
     return checked
 
 
@@ -864,8 +919,9 @@ def _circuit_fields(record: dict[str, Any]) -> dict[str, Any]:
     return {k: record.get(k) for k in keep}
 
 
-async def resolve_circuit(brand: Any, harness: CircuitHarness) -> tuple[Panel, Circuit]:
-    """Find the one circuit by its exact name (and panel), through the server's own read."""
+async def resolve_circuit(brand: Any, harness: CircuitHarness) -> str:
+    """Find the one circuit by its exact name (and panel) with the brand's own panels read,
+    and return its state."""
     panels = await brand.read_panels()
     matches = [
         (p, c)
@@ -879,10 +935,76 @@ async def resolve_circuit(brand: Any, harness: CircuitHarness) -> tuple[Panel, C
     ((panel, circuit),) = matches
     if not circuit.metered or not circuit.remote_capable or circuit.switching_key is None:
         raise Stop("the panel does not offer that circuit for remote switching")
+    if circuit.state is None:
+        raise Stop("the circuit's state cannot be read")
     harness.key, harness.hub = circuit.switching_key, panel.key
-    harness.log(kind="found", position=circuit.position, poles=circuit.poles,
+    harness.log(kind="start", position=circuit.position, poles=circuit.poles,
                 state=state_record(circuit), panel_online=panel.online)  # fmt: skip
-    return panel, circuit
+    return circuit.state
+
+
+async def read_circuit_state(brand: Any, harness: CircuitHarness) -> str | None:
+    """The circuit's state now, with the brand's own panels read; None when not found."""
+    panels = await brand.read_panels()
+    found = next(
+        (c for p in panels.panels if p.key == harness.hub for c in p.circuits
+         if c.switching_key == harness.key and c.name == harness.name),
+        None,
+    )  # fmt: skip
+    return found.state if found is not None else None
+
+
+async def settle_circuit(
+    brand: Any,
+    harness: CircuitHarness,
+    sleep: Callable[[float], Awaitable[Any]],
+    settle: float,
+    every: float,
+) -> str | None:
+    """The circuit's state at the end. When a request went out in this run, it is read
+    every *every* seconds for *settle* seconds first, so that a report the panel sends
+    late is seen; the last read counts."""
+    waits = math.ceil(settle / every) if harness.sent and not harness.dry_run else 0
+    if waits:
+        harness.echo(f"   reading the circuit for {settle:g} s, for a late report")
+    state: str | None = None
+    for attempt in range(waits + 1):
+        if attempt:
+            await sleep(every)
+        try:
+            state = await read_circuit_state(brand, harness)
+        except Exception as exc:  # a failed read: the state is not known
+            harness.echo(f"   reading the circuit failed: {exc}")
+            state = None
+        harness.log(kind="settle-read", state=state)
+    return state
+
+
+ACTIONS = {
+    ("on", "remotely_off"): "Switch it on from the brand's app",
+    ("remotely_off", "on"): "Switch it off from the brand's app",
+}
+
+
+def circuit_ending(
+    name: str, start: str, final: str | None, stopped: bool, echo: Callable[[str], None]
+) -> int:
+    """Print the last lines, and return the exit status."""
+    if final is None:
+        echo(f"CIRCUIT {name}: state NOT known (it was {start} at the start). Check it in "
+             "the brand's app and at the panel.")  # fmt: skip
+        return 1
+    if final == start:
+        early = "; the run stopped early, check the log" if stopped else ""
+        echo(f"CIRCUIT {name}: as it started ({final}){early}")
+        return 2 if stopped else 0
+    if final == "remotely_off":
+        echo("WARNING: the circuit is remotely off. Its handle still shows on: it must not "
+             "be treated as safe to work on.")  # fmt: skip
+    action = ACTIONS.get((start, final), "Check it in the brand's app")
+    echo(f"CIRCUIT {name}: NOT as it started: it was {start} and is now {final}. {action}, "
+         "and confirm it at the panel.")  # fmt: skip
+    return 1
 
 
 async def run_circuit(
@@ -893,10 +1015,14 @@ async def run_circuit(
     timings: Timings | None = None,
     samples_dir: Path = SAMPLES,
     echo: Callable[[str], None] = print,
+    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    settle: float = CIRCUIT_SETTLE,
+    settle_every: float = CIRCUIT_SETTLE_EVERY,
     **_: Any,
 ) -> int:
-    """Circuit mode. Returns the exit status: 0 all calls ran, 2 stopped early, 1 not
-    started."""
+    """Circuit mode. Returns the exit status: 0 every call ran and the circuit is as it
+    started; 2 the run stopped early and the circuit is as it started; 1 it refused to
+    start, or the circuit is not as it started, or its state is not known."""
     out = Path(args.out).resolve()
     try:
         calls = check_circuit_calls(json.loads(args.calls), args.circuit, args.panel)
@@ -907,8 +1033,11 @@ async def run_circuit(
     except (Stop, ValueError, FileExistsError) as exc:
         echo(f"NOT STARTED: {exc}")
         return 1
+    limit = args.circuit_limit
+    if limit is None:  # one PATCH at most for each circuit command in the list
+        limit = sum(1 for c in calls if c.tool in CIRCUIT_COMMANDS)
     harness = CircuitHarness(
-        out, args.circuit, args.panel, limit=args.circuit_limit, dry_run=args.dry_run, echo=echo
+        out, args.circuit, args.panel, limit=limit, dry_run=args.dry_run, echo=echo
     )
     refuse_websockets(harness)  # type: ignore[arg-type]
     tmp = Path(tempfile.mkdtemp(prefix="leviton-live-"))
@@ -922,25 +1051,30 @@ async def run_circuit(
     register_secret(token)
 
     network = inner or httpx2.AsyncHTTPTransport(trust_env=False)
-    brand = connect(
-        settings,
-        transport=CircuitGuardTransport(harness, network),
-        env={},
-        op_reader=refuse_op,
-        timings=timings,
-    )
+
+    def brand() -> Any:
+        return connect(
+            settings,
+            transport=CircuitGuardTransport(harness, network),
+            env={},
+            op_reader=refuse_op,
+            timings=timings,
+        )
+
+    server_brand = brand()
+    reader = brand()  # the harness's own reads: the server closes its brand when it stops
     raw = httpx2.AsyncClient(base_url=BASE, transport=network, trust_env=False, timeout=30)
     loop = asyncio.get_running_loop()
     handled: list[signal.Signals] = []
-    stopped = False
     try:
         try:
-            await resolve_circuit(brand, harness)
+            start = await resolve_circuit(reader, harness)
         except Exception as exc:
             echo(f"NOT STARTED: {exc}")
             return 1
+        echo(f"   the circuit is {start} at the start")
         calls_task = asyncio.create_task(
-            _circuit_calls(brand, settings, harness, raw, token, calls)
+            _circuit_calls(server_brand, settings, harness, raw, token, calls)
         )
 
         def on_signal(number: signal.Signals) -> None:
@@ -959,25 +1093,16 @@ async def run_circuit(
             )
             calls_task.cancel()
         stopped = await _settled(calls_task, echo) or harness.stop_reason is not None
-        final = "not read"
-        try:  # read directly: the server closed its own connection when the calls ended
-            record = await harness.read(raw, token)
-            final = circuit_from_record(record, harness.hub).state or "not read"
-            harness.log(kind="final", state=final, record=_circuit_fields(record))
-        except Exception as exc:
-            echo(f"   final read failed: {exc}")
-            harness.log(kind="final", state=final)
+        final = await settle_circuit(reader, harness, sleep, settle, settle_every)
+        harness.log(kind="final", start=start, state=final, stopped=stopped)
     finally:
         for number in handled:
             loop.remove_signal_handler(number)
         await raw.aclose()
-        await brand.close()
+        await reader.close()
+        await server_brand.close()
         shutil.rmtree(tmp, ignore_errors=True)
-    if final == "remotely_off":
-        echo("WARNING: the circuit is left remotely off. Its handle still shows on: it must "
-             "not be treated as safe to work on.")  # fmt: skip
-    echo(f"CIRCUIT {args.circuit}: {final}")
-    return 2 if stopped else 0
+    return circuit_ending(args.circuit, start, final, stopped, echo)
 
 
 async def _circuit_calls(
@@ -986,13 +1111,19 @@ async def _circuit_calls(
     harness: CircuitHarness,
     raw: httpx2.AsyncClient,
     token: str,
-    calls: list[tuple[str, dict[str, Any]]],
+    calls: list[CircuitCall],
 ) -> bool:
-    """Run the calls. Returns True if the run stopped before the end. Never raises."""
+    """Run the calls. Returns True if the run stopped before the end. Never raises.
+
+    The run stops at once after a circuit command whose outcome is neither ``reported``
+    (the panel reported the asked state) nor ``not_sent``, after a repeat that sent
+    anything, and after any refused request: the circuit's state is then not what the
+    next call expects."""
     try:
         async with Client(build_server(brand, settings)) as client:
-            for tool, arguments in calls:
-                harness.new_call()
+            for call in calls:
+                tool, arguments = call.tool, call.arguments
+                harness.new_call(call)
                 before = _circuit_fields(await harness.read(raw, token))
                 started = time.time()
                 result = await client.call_tool(tool, arguments, raise_on_error=False)
@@ -1020,6 +1151,15 @@ async def _circuit_calls(
                 harness.echo(f"   circuit: {json.dumps(before)} -> {json.dumps(after)}")
                 if harness.refused:
                     raise Stop(f"a request was refused: {harness.refused}")
+                if tool in CIRCUIT_COMMANDS:
+                    outcome = None if result.is_error else payload.get("outcome")
+                    reason = None if result.is_error else payload.get("reason")
+                    if call.repeat and outcome != "not_sent":
+                        raise Stop(f"{tool} repeated, and it did not end not_sent: check the "
+                                   "circuit")  # fmt: skip
+                    if outcome not in ("reported", "not_sent"):
+                        ended = "an error" if result.is_error else f"{outcome} ({reason})"
+                        raise Stop(f"{tool} ended {ended}: check the circuit")
     except asyncio.CancelledError:
         reason = harness.stop_reason or "interrupted"
         harness.echo(f"STOPPED: {reason}")
