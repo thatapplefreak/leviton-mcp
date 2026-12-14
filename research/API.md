@@ -277,6 +277,45 @@ the sign-in and subscriptions. Nine notifications arrived from four devices, all
 Not established: whether a command from the brand's own app or a schedule carries `client_id` (expected, unverified),
 what the `chgReason` values mean, and whether `motionOccupied` is ever pushed without a `power` change.
 
+## Circuit switching (supervised live test, 2026-12-14)
+
+✅ Tested once, with the owner watching the panel, on one remote-capable two-pole smart breaker (`canRemoteOn: true`)
+on the newer hub (`IotWhem`), drawing nothing at the time. Each direction is ONE request to the breaker itself, with only
+the usual `Authorization` header, and a body holding a single JSON boolean that is always `true`:
+
+- **Off:** `PATCH /ResidentialBreakers/{id}` with `{"remoteTrip": true}`. The reply is 200 with the whole record:
+  `remoteTrip` true, `remoteState` still `RemoteON`. About one and a half seconds later the record shows `remoteTrip`
+  back to false, and then `remoteState: "RemoteOFF"`. `currentState` stays `ManualON`. The owner confirmed the breaker
+  showed off at the panel.
+- **On:** `PATCH /ResidentialBreakers/{id}` with `{"remoteOn": true}`. The reply is 200 with `remoteOn` true and
+  `remoteState` still `RemoteOFF`. About two seconds later the record shows `remoteOn` false and
+  `remoteState: "RemoteON"`. The owner confirmed the breaker showed on again.
+- Before and after each direction, the only fields of the record that differ are `remoteState` and `lastUpdated`.
+- **Unlike a switch, a circuit gives a real sign that the panel acted.** The reply to the request still shows the old
+  `remoteState`; it changes only when the hub reports back. On the websocket (a research listener subscribed to the
+  breaker and its hub) the cloud's echo of the request carried `client_id` and the requested field, and the hub's own
+  messages that followed carried no `client_id` and held `remoteState` plus the request flag reset to false. The hub's
+  messages arrived both for the breaker and nested under the hub as `ResidentialBreaker: [...]`.
+
+From the web app's code (not exercised):
+
+- The app sends exactly these two bodies and never sends `false` for either field. It gives up on the request after
+  10 seconds, then checks `remoteState` every half second for up to about 25 seconds and treats any change as success.
+- It offers the control only when: the breaker has `canRemoteOn`; the hub is the newer kind and is online; the user is
+  not a guest; `currentState` is `ManualON` (or `NotCommunicating` with `currentStatePrev` `ManualON`); and
+  `remoteState` is `RemoteON`, `RemoteOFF` or `UNKNOWN`. It does not look at `locked`, `operationalState`, model or
+  firmware.
+- `remoteState` values it knows: `RemoteON`, `RemoteOFF`, `RemoteERROR`, `RemoteOVERVOLTAGE`, `RemoteOVERVOLTAGEON`,
+  `RemoteOVERVOLTAGEOFF`, `RemotePENDINGON`, `RemotePENDINGOFF`, `RemoteFAILEDON`, `RemoteFAILEDOFF`, `UNKNOWN`.
+  `currentState` values include `ManualON`, `ManualOFF`, `SoftwareTrip`, `NotCommunicating`, and fault values such as
+  `GFCIFault`, `OverloadTrip` and `ShortCircuitTrip`.
+- On the older hub (`ResidentialBreakerPanel`) the app offers only a trip, never a remote on.
+- Schedules switch breakers through the hub with a different request. Nothing here uses it.
+
+Not tested: a single-pole breaker; a breaker under load; remote on after an off made by hand or after a fault; a
+breaker with `locked` set; a request while the hub is offline; what the pending and failed `remoteState` values look
+like in practice; whether the cloud refuses the request when the app's conditions are not met.
+
 ## Still open (each needs a write, so needs the owner's go-ahead)
 
 - What a fan or dimmer physically does when given an out-of-range or in-between `brightness`, and whether a light that

@@ -54,7 +54,7 @@ Not in scope: rules that run on their own inside the server, Leviton scenes and 
 
 - Off and on, one named circuit per command. No group or whole-panel command.
 - Every switch-off result carries a switch-off warning naming the circuit. Nothing is refused.
-- The request format comes from the app's code only. Do not build or send it until a supervised live test on a circuit the owner picks has confirmed it.
+- The two requests (off and on) were confirmed in a live test the owner supervised on 2026-12-14, on one two-pole breaker on the newer hub: see `research/API.md`, "Circuit switching". Send exactly those two requests and nothing else to a circuit or panel. A circuit, unlike a device, gives a real sign that the panel acted: its record's `remoteState` changes only when the hub reports back.
 
 ## What is known about the API
 
