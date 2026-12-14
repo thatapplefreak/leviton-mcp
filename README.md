@@ -1,27 +1,38 @@
 # leviton-mcp
 
 An [MCP](https://modelcontextprotocol.io) server that lets an AI assistant control
-the lights, fans and appliances of one home and answer questions about it, through
-the My Leviton cloud: which devices there are and in which room, what is on, how
-much electricity the home, a panel or a circuit has used and what it cost, and how
-much the home is drawing now. Built on [FastMCP](https://gofastmcp.com), like its
-sibling `subaru-mcp`.
+the lights, fans and appliances of one home, switch its metered circuits off and on,
+and answer questions about it, through the My Leviton cloud: which devices there are
+and in which room, what is on, how much electricity the home, a panel or a circuit
+has used and what it cost, and how much the home is drawing now. Built on
+[FastMCP](https://gofastmcp.com), like its sibling `subaru-mcp`.
 
 - **Commands for lights, fans and appliances.** Turn on and off, set a light's
-  brightness, set a fan's speed. No tool can switch a circuit or touch a panel.
+  brightness, set a fan's speed.
+- **Circuit switching: not yet run against the real service.** Switch one named
+  metered circuit off, or back on. Every switch-off that was sent carries a
+  switch-off warning: power to everything on the circuit was cut (or may have been),
+  the circuit still looks on at its handle in the panel, and it is not safe to work
+  on. The result says whether the panel itself reported the new state. The two
+  requests were confirmed once in a supervised live test; the server's own circuit
+  tools have only run against made-up data (see [Circuit switching](#circuit-switching)).
 - **History and occupancy.** The HTTP service (or the recorder) stays connected to
   the cloud and records each change it sees, and says when it was not watching.
   Assistants can read which rooms are occupied. **First run against the real
   service on 2026-12-13**, while the home was quiet: no real change has been
   recorded yet.
-- **Results say what the cloud accepted.** A command returns as soon as the cloud
+- **Results say what is known.** A device command returns as soon as the cloud
   answers, and reports what the cloud accepted and now records, never that a device
-  changed: nothing the cloud sends shows that.
+  changed: nothing the cloud sends shows that. A circuit, unlike a device, gives a
+  real sign: a circuit command waits up to about 25 seconds for the panel's own
+  report and says whether it came.
 - **Brand-neutral tools.** Tools talk about lights, fans, rooms, panels and
   circuits. All Leviton code sits behind one internal interface.
 - **Only confirmed requests.** The server can send only the requests that were
-  checked against the real service: one login POST, a fixed list of GETs, and one
-  request for commands, a PATCH of one device with exactly one of three bodies.
+  checked against the real service: one login POST, a fixed list of GETs, a PATCH of
+  one device with exactly one of three bodies, and a PATCH of one circuit with exactly
+  `{"remoteTrip": true}` or `{"remoteOn": true}`. Nothing is ever sent to a panel's
+  hub.
 - **Never open to the internet without sign-in.** Over HTTP, one GitHub account
   is allowed and nothing else.
 
@@ -32,14 +43,18 @@ sibling `subaru-mcp`.
 
 ## Status
 
-Build step 3 of 4: **the always-on connection** (history and occupancy), on top of
-step 1's reads and step 2's commands. Circuit switching comes later.
+Build step 4 of 4: **circuit switching**, on top of step 1's reads, step 2's commands
+and step 3's always-on connection (history and occupancy). All four steps are built.
+Circuit switching is built and tested against made-up data only: the server's circuit
+tools have **not yet been run against the real service** ([issue #9](../../issues/9)).
+The two requests they send were confirmed once, by hand, in a live test the owner
+supervised on 2026-12-14.
 
 | | |
 |---|---|
 | Run live | Every read tool, over stdio, against one real account. The commands, on 2026-12-12, against one dimmable light and one fan, through the research script with its guards: first the step 2 code, which still waited for each device's own message, then the current code, which reports cloud acceptance only ([issue #5](../../issues/5); see the [live checks](#live-checks) below). |
 | First run live | **The always-on connection, the recorder (`--transport record`), `history` and `occupancy`** ([issue #7](../../issues/7)): on 2026-12-13 the recorder connected to the real service and was watched for about half an hour, and both tools answered from a separate process while it ran (see the [live checks](#live-checks) below). The home was quiet, so no real change has been recorded yet. |
-| Not yet run live | Recording a real change, the hourly home read, a reconnect and its backoff, the 90-second silence limit, and a renewed token on an open connection: these have run against made-up data and a fake connection only. `set_device_kind`. |
+| Not yet run live | **`switch_off_circuit` and `switch_on_circuit`**, the circuit states in `list_panels`, and the research script's circuit mode ([issue #9](../../issues/9); see [Live checks](#live-checks)). Recording a real change, the hourly home read, a reconnect and its backoff, the 90-second silence limit, and a renewed token on an open connection: these have run against made-up data and a fake connection only. `set_device_kind`. |
 | Not yet | HTTP mode against real clients. Two-factor sign-in (the server stops with an error). |
 
 An account with more than one home is refused: no tool takes or returns a brand ID.
@@ -189,7 +204,7 @@ Steps:
 
 ## Tools
 
-Seven tools read (annotated read-only) and five change things. Device, room, panel
+Seven tools read (annotated read-only) and seven change things. Device, room, panel
 and circuit names must match the lists exactly, case ignored. On a mismatch the
 error lists the real names and nothing is substituted.
 
@@ -197,13 +212,15 @@ error lists the real names and nothing is substituted.
 |---|---|
 | `list_devices` | Every device with its room, kind, kind source, online flag and state: on/off, brightness (dimmable lights that are on), speed (fans, also while off: the speed `turn_on` uses). Optional `room` and `kind` filters. Also returns the room names and any kind override that matches no device. |
 | `what_is_on` | Only the devices that are on, in the home or one `room`, and how many devices are offline. |
-| `list_panels` | The panels and their circuits by position, and which circuits are metered. |
+| `list_panels` | The panels and their circuits by position, and which circuits are metered. Each metered circuit also shows its state (`on`, `remotely_off`, `off_at_panel`, `tripped`, `not_reporting`, `unknown`), its `handle`, its `remote` switch when it can be switched remotely, `trip_cause` when tripped, and `can_switch` (`off`, `on` or `null`) with `cannot_switch_reason` when it cannot be switched now. A `state_note` explains the states. |
 | `usage` | kWh and cost for the whole home, one `panel` or one metered `circuit`, in a `view`: `day` (today by hour, up to now), `7_days`, `30_days` (the days before today), `12_months` (up to 12 months by month, ending with this month; whether that is the calendar year or the 12 months ending this month is not confirmed yet). Cost uses the rate saved in the My Leviton app; without one there are no cost figures. The result says what it covers at the top level: `covers` (`whole_home`, `panel` or `circuit`), and `panel` and `circuit` names when they apply. |
 | `current_draw` | Watts now for the whole home (from the measurement where the supply enters the main panel) and each metered circuit, highest first; or one panel or circuit. Only as recent as each panel's last reported change. A two-pole circuit also shows each leg, and its total is marked unconfirmed. A circuit with no reported draw has no figure. |
 | `turn_on`, `turn_off` | Turn a target on or off. A fan comes on at its last speed. Turning on an open-flame appliance returns a flame warning. |
 | `set_brightness` | Set a `brightness` from 1 to 100 on a dimmable light or the lights of a target. A value outside a light's own range is set to the nearest allowed value, and the result says what was set. A light that is off is turned on. Lights that cannot dim are skipped (refused when named). |
 | `set_speed` | Set a fan, or the fans of a target, to `low`, `medium`, `high` or `max`. A fan that is off is turned on at that speed. |
 | `set_device_kind` | Set a device's kind override, or remove it with `no_override` (see [Kinds](#kinds)). |
+| `switch_off_circuit` | Switch off one metered `circuit`, by name (with its `panel` when two panels share the name). Returns a switch-off warning whenever the request was sent. Annotated destructive. Not yet run against the real service. |
+| `switch_on_circuit` | Switch on one metered `circuit` that is remotely off. A circuit off at its handle or tripped is not sent anything: it has to be switched on or reset at the panel. Annotated destructive. Not yet run against the real service. |
 | `history` | The changes this machine recorded, newest first: on, off, a new brightness or speed, a room becoming occupied or empty, with where each came from. Filters: one `device`, a `room`, a `kind`, `changes` (`all`, `state`, `occupancy`), `since` and `until` (ISO 8601; without an offset, the home's local time; default the last 24 hours), `limit` (1 to 500, default 50). Also the monitoring windows and the gaps for the period. Reads files on this machine only, never the cloud (see [History and occupancy](#history-and-occupancy)). |
 | `occupancy` | Each device that reports occupancy, by room: `occupied` or `empty` as the cloud last recorded it, its online flag, and `since` when the history shows it. Optional `room`. Says so when no device reports occupancy. |
 
@@ -276,6 +293,97 @@ A loose cap stops runaway loops: at most 30 commands in any minute, for the whol
 server, where a command on many devices counts once. The 31st is refused with
 `COMMAND_LIMIT`, sends nothing and says when the next can go. There is no daily cap
 and no cooldown, and a restart clears it.
+
+## Circuit switching
+
+> **Not yet run against the real service.** The two requests below were confirmed
+> once, by hand, in a live test the owner supervised on 2026-12-14, on one two-pole
+> circuit drawing nothing (`research/API.md`, "Circuit switching"). The server's own
+> circuit tools, the watch and every outcome other than the panel reporting in time
+> have run against made-up data and a fake panel only. The live checks still needed
+> are listed under [Live checks](#live-checks).
+
+`switch_off_circuit` and `switch_on_circuit` act on exactly one metered circuit, named
+exactly (case ignored), with the panel named too when two panels have a circuit of
+that name. There is no kind, room, panel-wide or home-wide target, and no tool takes a
+list.
+
+**The switch-off warning.** Every switch-off whose request was handed to the network
+carries `switch_off_warning`, naming the circuit and its panel, whatever the outcome:
+
+- Power to everything on that circuit was cut (`reported`), or may have been (any
+  other outcome). The server cannot know what a circuit feeds.
+- A circuit switched off this way **still looks on at its handle** in the panel: the
+  handle does not move, only an indicator on the circuit shows it is off (seen in the
+  live test). It must not be treated as safe to work on.
+
+The tool description and the server instructions add that switching off the circuit
+that feeds the machine this server runs on, the home's internet connection or the
+panel's own link to the cloud would cut the server off, so it could not switch the
+circuit back on. This is a warning for the assistant to raise, not a refusal: the
+server does not know what a circuit feeds and refuses nothing for that reason. A
+`not_sent` result carries no warning, because nothing was cut.
+
+**Which circuits.** Checked in this order after the name is found:
+
+| Circuit | Result |
+|---|---|
+| Not metered | Error `NOT_METERED`, nothing sent. |
+| Metered, but the panel does not offer it for remote switching | Error `UNSUPPORTED`, nothing sent. |
+| Its panel is offline | `not_sent`, `panel_offline` (never tested). |
+| Marked locked | `not_sent`, `locked` (what the mark means is not known). |
+| Tripped, or off at its handle | `not_sent`, `tripped` or `off_at_panel`: a remote request cannot move a handle, so it has to be reset or switched on at the panel by a person. |
+| The panel is not in contact with it, or its handle state is not understood | `not_sent`, `not_reporting` or `state_unknown`. |
+| Its remote switch is still changing, reports a fault, or is not reported | `not_sent`, `remote_switch_busy`, `remote_switch_fault` or `remote_state_unknown`. |
+| Already in the asked state | `not_sent`, `already_off` or `already_on`. |
+| Handle on, remote switch on (switch-off) or off (switch-on) | One request is sent. |
+
+Only the last row sends, and it is the case seen in the live test. A single-pole
+circuit, or one drawing power (or with no draw reading) for a switch-off, is switched
+when asked and flagged `untested` with an `untested_note`.
+
+**States.** `list_panels` and every circuit result describe a metered circuit as
+`on`, `remotely_off` (switched off remotely; still looks on at its handle),
+`off_at_panel` (its handle is off), `tripped` (with `trip_cause`: `overload`,
+`short_circuit`, `ground_fault` or `other`), `not_reporting` or `unknown`, as the
+panel last reported it to the cloud. A circuit carries power only when its handle and
+its remote switch are both on.
+
+**Each call, in order.** Check the arguments (no network); take the command lock
+(shared with the device commands, so one command of either sort runs at a time);
+check the cap (shared too); read the panels fresh; find the circuit; apply the checks
+above. When it sends: get the token as its own step (10 s at most), run the client's
+own check on the request, count the command, and hand exactly one request to the
+network (10 s at most): `PATCH /ResidentialBreakers/<id>` with `{"remoteTrip": true}`
+to switch off or `{"remoteOn": true}` to switch on. It is never sent twice: not after
+a timeout, a server error, a 401 or a lost answer.
+
+**The watch.** The answer to the request still shows the old state; the circuit's
+record changes only when the panel reports back (about 1.5 to 2 seconds in the live
+test). So after a 200, after no answer, or after any status but a 4xx, the server
+reads the circuit's own panel list (the same confirmed read `list_panels` uses) 1 s
+after the answer and then 1 s after each read ends, for at most 25 s in all, each read
+limited to 5 s. It stops as soon as the panel reports the requested state, or another
+one (a failed, error or over-voltage remote switch, or a handle that is off, tripped or
+not reporting). A read that fails passingly is skipped; a rate limit or a rejected
+sign-in ends the watch at once. That is at most about 25 reads per call; they are not
+counted by the cap.
+
+**Outcomes.**
+
+| Outcome | |
+|---|---|
+| `reported` | The panel reported the requested state during the watch (see `after`). With a reason (`no_answer_from_cloud`, `cloud_error`, `answer_not_understood`) when the cloud did not answer the request properly but the panel then reported it. |
+| `accepted` | The cloud answered 200, but `not_reported` (the panel had not reported the new state when the watch ended), `reported_other` (the panel reported another state) or `watch_failed` (the circuit could not be read afterwards). |
+| `unknown` | The request got no answer, a server error, or a status this server does not understand, and the panel did not report the requested state. Still watched: `after` shows what was seen. |
+| `failed` | The cloud refused the request: `cloud_refused` (with the status), `rate_limited`, `sign_in_rejected`. Not watched. |
+| `not_sent` | Nothing was handed to the network: a state reason above, or `sign_in_failed`, `could_not_connect`, `not_sendable`. |
+
+Each result also has `circuit` (name, panel, position, poles), `before` (the state
+from the fresh read), `after` and `watched_seconds` when there was a watch, a `note`
+telling the assistant how to word the outcome, and the `state_note`. An error always
+means nothing was sent. Circuit switches are not written to the command journal or the
+history, and nothing about them uses the live connection.
 
 ## History and occupancy
 
@@ -403,10 +511,20 @@ its formatting is not kept.
 ## Safety properties
 
 - The HTTP client refuses any request that is not on its confirmed list before it
-  reaches the network. Its one request that changes anything is a PATCH of one
-  device (`/IotSwitches/<number>`, no query) with exactly one of `{"power": "ON"}`, `{"power": "OFF"}` or
-  `{"brightness": n}` with n a whole number from 1 to 100. Nothing can reach a panel,
-  breaker or circuit, and panels are never put into live mode. No PUT, no DELETE.
+  reaches the network. Two requests change anything. A PATCH of one device
+  (`/IotSwitches/<number>`, no query) with exactly one of `{"power": "ON"}`,
+  `{"power": "OFF"}` or `{"brightness": n}` with n a whole number from 1 to 100. And a
+  PATCH of one circuit (`/ResidentialBreakers/<letters and digits>`, no query) with
+  exactly `{"remoteTrip": true}` or `{"remoteOn": true}`: one field, its value the
+  boolean true itself (`false`, `1`, `"true"`, two fields or any other field are
+  refused). Each body is accepted only on its own path. Nothing can reach a panel's
+  hub, a current transformer or the older hub's records, and panels are never put
+  into live mode. No PUT, no DELETE, no POST but the login, and no direct read of one
+  circuit.
+- A circuit command sends at most one request, never resent, and only for the case
+  seen in the live test (handle on, remote switch in the opposite state). It then reads
+  its circuit's own panel list at most about 25 times in 25 seconds. Circuit commands
+  share the lock and the cap with device commands, and never use the live connection.
 - The live connection (a websocket) is opened only by the recording process (the HTTP
   service or the record mode), never by stdio, and only to
   `wss://socket.cloud.leviton.com`. A guard lets through only the two confirmed
@@ -447,7 +565,9 @@ its formatting is not kept.
   only, never logged.
 - Library exception text is never forwarded. Clients get a fixed message per code.
 - Each tool call and its outcome is logged without arguments. A command's outcome
-  line adds how many devices had each outcome, never names.
+  line adds how many devices had each outcome, never names. A circuit command's
+  outcome line adds only the outcome and reason words, for example
+  `Tool switch_on_circuit: ok (not_sent, off_at_panel)`.
 - Every file the server writes is mode `0600` in a `0700` directory, written
   atomically. A state file others can read is refused.
 
@@ -470,6 +590,15 @@ connect functions for every test: each attempt fails at once and is recorded, an
 any recorded attempt fails the test at teardown, so one the code swallows is still
 caught. A connect function imported before the fixture runs is not replaced, but it
 cannot reach a host without a lookup or a socket, which are.
+
+The fake cloud also holds invented circuits with the remote fields, and accepts only
+the two circuit PATCHes, to a circuit the brand's app would offer the control for,
+once between fresh reads of the home's panels; anything else is recorded as a problem.
+Per circuit, a test scripts the PATCH's answer (any status, a lost answer, a hang, a
+connection that cannot be made, an answer after applying it) and the panel's report
+(`PanelReport`: after n reads of its list, never, pending first, another remote or
+handle value, an unrecognised value, or the circuit missing from the list). Watch
+timings are passed in when the brand is built and shortened in tests.
 
 The live connection is tested through a fake one (`tests/live.py`), handed to the
 brand as its socket opener and scriptable per connection (ready, refused, never ready,
@@ -558,6 +687,39 @@ for the server; those marked *owner* need someone in the home:
 - L9: do "not ready", "challenge" or "deleted" ever arrive on a long-lived connection?
 - L10: one day of recording in HTTP mode: windows, reconnect reasons, reconciliation
   findings, file sizes.
+
+**Circuit switching, still to do** ([issue #9](../../issues/9)). None has been run.
+Each write needs the owner to name the circuit and the time; results go in
+`research/API.md` without home data:
+
+- LC1: end to end with the server's own tools, through the research script's circuit
+  mode (`research/tools/server_live.py --circuit`, usage at the top of the file), on the
+  circuit tested on 2026-12-14: `list_panels`, `switch_off_circuit` (one request,
+  `reported`, both warnings' text), `list_panels` (`remotely_off`, the owner confirms
+  the handle stayed on), `switch_off_circuit` again (`not_sent`, `already_off`),
+  `switch_on_circuit` (`reported`), `list_panels` (`on`). Check the requests, the
+  number of watch reads, the timings, no websocket and nothing to a hub.
+- LC2: a single-pole circuit, off and on.
+- LC3: a circuit drawing power, off and on: does the panel report the same way and as
+  fast, and what does the stored draw show afterwards?
+- LC4 (owner acts at the panel): a circuit switched off by hand: does the record show
+  the handle off, and what remote state?
+- LC5 (owner acts): after a remote off, the handle moved off and back on by hand: does
+  the circuit come back on, and what does the remote state show?
+- LC6 (owner acts, optional): a tripped circuit: what the record shows, and whether
+  "software trip" ever appears.
+- LC7: what the locked mark means, and whether the cloud accepts a request then.
+- LC8: what the record shows while a panel is offline, and whether the cloud accepts a
+  request then.
+- LC9: when the pending, failed, error, over-voltage, unknown and not-reporting values
+  appear in practice.
+- LC10: how long the panel takes to report across LC1 to LC3, and whether 25 s is
+  right.
+- LC11: whether a read about once a second for 25 s ever draws a rate limit.
+- LC12: the circuit request with an invalid token: 401, and nothing changes.
+- LC13 (only if the owner wants it): whether the cloud refuses a request outside the
+  app's conditions.
+- LC14: whether the second pole's handle field is ever filled in.
 
 **Still to do** (each needs the owner; not needed before the current commands are
 used):
