@@ -297,6 +297,16 @@ the usual `Authorization` header, and a body holding a single JSON boolean that 
   messages that followed carried no `client_id` and held `remoteState` plus the request flag reset to false. The hub's
   messages arrived both for the breaker and nested under the hub as `ResidentialBreaker: [...]`.
 
+✅ What the owner saw at the panel during the test: while the circuit was remotely off, the breaker's handle stayed in
+the on position and an indicator on the breaker flashed to show off. So a remote off does not move the handle: it opens
+something inside the breaker. That matches the record, where `currentState` stayed `ManualON` (the handle) and only
+`remoteState` changed (the remote switch). Two consequences:
+
+- A circuit that is remotely off still looks on at its handle. Remote off must not be treated as making a circuit safe
+  to work on (inference; the handle is the only thing a person at the panel can trust).
+- The two fields mean different things: `currentState` is the handle and any fault, `remoteState` is the remote switch.
+  A circuit carries power only when both say on.
+
 From the web app's code (not exercised):
 
 - The app sends exactly these two bodies and never sends `false` for either field. It gives up on the request after
