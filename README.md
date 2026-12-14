@@ -365,9 +365,19 @@ reads the circuit's own panel list (the same confirmed read `list_panels` uses) 
 after the answer and then 1 s after each read ends, for at most 25 s in all, each read
 limited to 5 s. It stops as soon as the panel reports the requested state, or another
 one (a failed, error or over-voltage remote switch, or a handle that is off, tripped or
-not reporting). A read that fails passingly is skipped; a rate limit or a rejected
-sign-in ends the watch at once. That is at most about 25 reads per call; they are not
-counted by the cap.
+not reporting). A read that times out, meets a passing server error, cannot be read,
+or does not list the circuit is skipped, and the watch goes on. The watch ends at once
+when a read meets any of these (after a 200, the outcome is then `accepted`,
+`watch_failed`):
+
+- a rate limit (on the read or on a sign-in);
+- a rejected sign-in: the password, or a fresh token rejected straight after signing in;
+- a request for a two-factor code;
+- a locked account;
+- an unexpected error.
+
+That is at most about 25 reads per call; they are not counted by the cap, and they log
+nothing but the existing status lines.
 
 **Outcomes.**
 
@@ -689,16 +699,22 @@ for the server; those marked *owner* need someone in the home:
   findings, file sizes.
 
 **Circuit switching, still to do** ([issue #9](../../issues/9)). None has been run.
-Each write needs the owner to name the circuit and the time; results go in
-`research/API.md` without home data:
+Each circuit command in a check needs the owner to name the circuit and the time;
+results go in `research/API.md` without home data:
 
-- LC1: end to end with the server's own tools, through the research script's circuit
-  mode (`research/tools/server_live.py --circuit`, usage at the top of the file), on the
-  circuit tested on 2026-12-14: `list_panels`, `switch_off_circuit` (one request,
-  `reported`, both warnings' text), `list_panels` (`remotely_off`, the owner confirms
-  the handle stayed on), `switch_off_circuit` again (`not_sent`, `already_off`),
-  `switch_on_circuit` (`reported`), `list_panels` (`on`). Check the requests, the
-  number of watch reads, the timings, no websocket and nothing to a hub.
+- LC1: end to end with the server's own tools, in one run of the research script's
+  circuit mode (`research/tools/server_live.py --circuit <name>`, usage at the top of
+  the file), on the circuit tested on 2026-12-14, on at the start: `list_panels`,
+  `switch_off_circuit` (one request, `reported`, both warnings' text), `list_panels`
+  (`remotely_off`, the owner confirms the handle stayed on), `switch_off_circuit` again
+  (`not_sent`, `already_off`), `switch_on_circuit` (`reported`), `list_panels` (`on`).
+  The script stops at once, sending nothing more, if a circuit command ends other than
+  `reported` or `not_sent`; it never sends one direction twice in a row, nor more
+  requests than circuit commands listed. It sends nothing to put the circuit back: its
+  last line says whether the circuit is as it started, read again for 30 s for a late
+  report, and if not, that the owner must switch it on or off from the brand's app and
+  confirm it at the panel. Check the requests, the number of watch reads, the timings,
+  no websocket and nothing to a hub.
 - LC2: a single-pole circuit, off and on.
 - LC3: a circuit drawing power, off and on: does the panel report the same way and as
   fast, and what does the stored draw show afterwards?
