@@ -16,12 +16,12 @@ import asyncio
 from typing import Literal
 
 from leviton_mcp import errors
-from leviton_mcp.brand import Brand, Circuit, CircuitReport, Direction, Panel, Panels
+from leviton_mcp.brand import Brand, Circuit, CircuitReason, CircuitReport, Direction, Panel
 from leviton_mcp.circuit_states import CIRCUIT_STATE_NOTE, not_sent_reason, state_record
 from leviton_mcp.command_cap import CommandCap
 from leviton_mcp.commands import CommandResult
 from leviton_mcp.errors import HomeError
-from leviton_mcp.tools import folded, listing
+from leviton_mcp.tools import find_circuit
 
 CircuitCommandName = Literal["switch_off_circuit", "switch_on_circuit"]
 
@@ -29,70 +29,72 @@ DIRECTION_WORDS: dict[Direction, str] = {"off": "remotely off", "on": "on"}
 
 # The notes, by outcome and reason. {direction} is "remotely off" or "on"; {watch} is the
 # configured watch time in seconds.
-NOTES: dict[tuple[str, str | None], str] = {
+NOTES: dict[tuple[str, CircuitReason | None], str] = {
     ("reported", None): (
         "reported means the cloud accepted the request and the panel then reported the "
         "circuit {direction} (see after). That is the panel's own report, not only the "
         "cloud's record of the request. Do not resend on your own."
     ),
-    ("accepted", "not_reported"): (
+    ("accepted", CircuitReason.NOT_REPORTED): (
         "The cloud accepted the request, but the panel had not reported the circuit "
         "{direction} when the server stopped watching, {watch} seconds later (see after). "
         "Whether the panel will act is not known. Do not resend on your own: tell the owner, "
         "and check the circuit with list_panels in a minute."
     ),
-    ("accepted", "reported_other"): (
+    ("accepted", CircuitReason.REPORTED_OTHER): (
         "The cloud accepted the request, but the panel then reported a state other than the "
         "one requested (see after). Tell the owner: the circuit may need to be checked at "
         "the panel or in the brand's app. Do not resend on your own."
     ),
-    ("accepted", "watch_failed"): (
+    ("accepted", CircuitReason.WATCH_FAILED): (
         "The cloud accepted the request, but the server could not read the circuit's state "
         "afterwards, so whether the panel acted is not known. Read it with list_panels before "
         "doing anything else, and tell the owner. Do not resend on your own."
     ),
-    ("not_sent", "panel_offline"): (
+    ("not_sent", CircuitReason.PANEL_OFFLINE): (
         "The cloud shows this circuit's panel offline, so nothing was sent. Switching a "
         "circuit while its panel is offline has not been tested."
     ),
-    ("not_sent", "locked"): (
+    ("not_sent", CircuitReason.LOCKED): (
         "The cloud marks this circuit as locked. What that means has not been checked, so "
         "this server does not switch it, and nothing was sent. The owner can use the brand's "
         "app."
     ),
-    ("not_sent", "not_reporting"): (
+    ("not_sent", CircuitReason.NOT_REPORTING): (
         "The panel reports that it is not in contact with this circuit, so its state is not "
         "known and nothing was sent."
     ),
-    ("not_sent", "state_unknown"): (
+    ("not_sent", CircuitReason.STATE_UNKNOWN): (
         "This circuit's state is one this server does not understand, so nothing was sent. "
         "The owner can check it in the brand's app."
     ),
-    ("not_sent", "remote_switch_busy"): (
+    ("not_sent", CircuitReason.REMOTE_SWITCH_BUSY): (
         "The panel reports this circuit's remote switch as still changing (see before), so "
         "nothing was sent. Check it again with list_panels in a minute."
     ),
-    ("not_sent", "remote_switch_fault"): (
+    ("not_sent", CircuitReason.REMOTE_SWITCH_FAULT): (
         "The panel reports a problem with this circuit's remote switch (see before), so "
         "nothing was sent. The owner should check the circuit at the panel or in the brand's "
         "app."
     ),
-    ("not_sent", "remote_state_unknown"): (
+    ("not_sent", CircuitReason.REMOTE_STATE_UNKNOWN): (
         "The panel does not report whether this circuit is remotely on or off, so nothing was sent."
     ),
-    ("not_sent", "already_off"): (
+    ("not_sent", CircuitReason.ALREADY_OFF): (
         "The panel already reports this circuit remotely off, so nothing was sent. Its handle "
         "still shows on: it must not be treated as safe to work on."
     ),
-    ("not_sent", "already_on"): "The panel already reports this circuit on, so nothing was sent.",
-    ("not_sent", "sign_in_failed"): (
+    ("not_sent", CircuitReason.ALREADY_ON): (
+        "The panel already reports this circuit on, so nothing was sent."
+    ),
+    ("not_sent", CircuitReason.SIGN_IN_FAILED): (
         "The server could not sign in to send the request, so nothing was sent."
     ),
-    ("not_sent", "could_not_connect"): (
+    ("not_sent", CircuitReason.COULD_NOT_CONNECT): (
         "The server could not connect to the cloud, so the request was not sent and changed "
         "nothing. The home's or the server's internet connection may be down: tell the owner."
     ),
-    ("not_sent", "not_sendable"): (
+    ("not_sent", CircuitReason.NOT_SENDABLE): (
         "The server could not send the request (see the server log), so nothing was sent."
     ),
 }
@@ -113,21 +115,21 @@ FAILED_NOTE = (
     "resend on your own."
 )
 # Two reasons whose note depends on the direction.
-PANEL_NOTES: dict[tuple[str, Direction], str] = {
-    ("tripped", "on"): (
+PANEL_NOTES: dict[tuple[CircuitReason, Direction], str] = {
+    (CircuitReason.TRIPPED, "on"): (
         "This circuit has tripped (see before). It cannot be switched on remotely: it has to "
         "be reset at the panel, by a person, after the cause has been dealt with. Nothing was "
         "sent."
     ),
-    ("tripped", "off"): (
+    (CircuitReason.TRIPPED, "off"): (
         "This circuit has tripped (see before), so it is already off, and nothing was sent. "
         "It has to be reset at the panel."
     ),
-    ("off_at_panel", "on"): (
+    (CircuitReason.OFF_AT_PANEL, "on"): (
         "This circuit is off at its handle in the panel. It cannot be switched on remotely: "
         "someone has to switch it on at the panel. Nothing was sent."
     ),
-    ("off_at_panel", "off"): (
+    (CircuitReason.OFF_AT_PANEL, "off"): (
         "This circuit is already off at its handle in the panel, so nothing was sent."
     ),
 }
@@ -182,7 +184,7 @@ class CircuitCommands:
             panels = await self._brand.read_panels()
             if not panels.panels:
                 raise HomeError(errors.NO_DATA, "The home has no panel.")
-            found_panel, found = _resolve(panels, panel, circuit)
+            found_panel, found = find_circuit(panels, panel, circuit, metered_only=True)
             if not found.metered:
                 raise HomeError(
                     errors.NOT_METERED,
@@ -205,46 +207,6 @@ class CircuitCommands:
         return _result(command, direction, found_panel, found, report)
 
 
-def _resolve(panels: Panels, panel: str | None, circuit: str) -> tuple[Panel, Circuit]:
-    """The one circuit named, matched exactly with case ignored, over every panel or the
-    one named."""
-    candidates = list(panels.panels)
-    if panel is not None:
-        candidates = [p for p in panels.panels if folded(p.name) == folded(panel)]
-        if not candidates:
-            names = listing(p.name for p in panels.panels)
-            raise HomeError(
-                errors.UNKNOWN_PANEL, f"No panel is named {panel!r}. The panels are: {names}."
-            )
-        if len(candidates) > 1:
-            raise HomeError(errors.AMBIGUOUS_NAME, f"More than one panel is named {panel!r}.")
-    matches = [(p, c) for p in candidates for c in p.circuits if folded(c.name) == folded(circuit)]
-    if not matches:
-        # Only metered names: only those could be switched, and a long list of unnamed
-        # ordinary positions would hide them.
-        names = listing(c.name for p in candidates for c in p.circuits if c.metered)
-        where, there = (f" in {candidates[0].name}", " there") if panel is not None else ("", "")
-        raise HomeError(
-            errors.UNKNOWN_CIRCUIT,
-            f"No circuit{where} is named {circuit!r}. The metered circuits{there} are: "
-            f"{names}. list_panels shows every circuit and which can be switched.",
-        )
-    if len(matches) > 1:
-        panel_names = list(dict.fromkeys(p.name for p, _ in matches))
-        if len(panel_names) > 1:
-            raise HomeError(
-                errors.AMBIGUOUS_NAME,
-                f"A circuit named {circuit!r} is in more than one panel: "
-                f"{', '.join(panel_names)}. Name the panel too.",
-            )
-        raise HomeError(
-            errors.AMBIGUOUS_NAME,
-            f"More than one circuit in {panel_names[0]} is named {circuit!r}. Rename one in "
-            "the brand's app.",
-        )
-    return matches[0]
-
-
 def _note(report: CircuitReport, direction: Direction) -> str:
     words = DIRECTION_WORDS[direction]
     if report.outcome == "reported" and report.reason is not None:
@@ -253,8 +215,8 @@ def _note(report: CircuitReport, direction: Direction) -> str:
         return UNKNOWN_NOTE.format(direction=words)
     if report.outcome == "failed":
         return FAILED_NOTE
-    if (report.reason or "", direction) in PANEL_NOTES:
-        return PANEL_NOTES[(report.reason or "", direction)]
+    if report.reason is not None and (report.reason, direction) in PANEL_NOTES:
+        return PANEL_NOTES[(report.reason, direction)]
     return NOTES[(report.outcome, report.reason)].format(
         direction=words, watch=f"{report.watch_limit:g}"
     )

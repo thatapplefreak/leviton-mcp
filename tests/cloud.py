@@ -296,7 +296,7 @@ class PanelReport:
     never: bool = False  # the panel never reports
     pending: bool = False  # the reads before then show the remote switch pending
     remote: str | None = None  # report this remote value instead of the requested one
-    handle: str | None = None  # report this handle value instead (remote unchanged)
+    handle: str | None = None  # report this handle value (the remote unchanged unless given)
     missing: bool = False  # the circuit is missing from every read after the request
 
 
@@ -619,9 +619,9 @@ class FakeCloud:
             record[sent_field] = False
             if report.handle is not None:
                 record["currentState"] = report.handle
-            elif report.remote is not None:
+            if report.remote is not None:
                 record["remoteState"] = report.remote
-            else:
+            elif report.handle is None:
                 record["remoteState"] = "RemoteOFF" if sent_field == "remoteTrip" else "RemoteON"
             if not report.missing:
                 del self._reporting[circuit_id]

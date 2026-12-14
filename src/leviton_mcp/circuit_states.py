@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from leviton_mcp.brand import Circuit, Direction, Panel
+from leviton_mcp.brand import Circuit, CircuitReason, Direction, Panel
 
 CIRCUIT_STATE_NOTE = (
     "state on: the handle is on and, for a circuit that can be switched remotely, so is its "
@@ -22,17 +22,17 @@ CIRCUIT_STATE_NOTE = (
 )
 
 _HANDLE_REASONS = {
-    "tripped": "tripped",
-    "off": "off_at_panel",
-    "not_reporting": "not_reporting",
+    "tripped": CircuitReason.TRIPPED,
+    "off": CircuitReason.OFF_AT_PANEL,
+    "not_reporting": CircuitReason.NOT_REPORTING,
 }
 _REMOTE_REASONS = {
-    "pending_on": "remote_switch_busy",
-    "pending_off": "remote_switch_busy",
-    "failed_on": "remote_switch_fault",
-    "failed_off": "remote_switch_fault",
-    "error": "remote_switch_fault",
-    "overvoltage": "remote_switch_fault",
+    "pending_on": CircuitReason.REMOTE_SWITCH_BUSY,
+    "pending_off": CircuitReason.REMOTE_SWITCH_BUSY,
+    "failed_on": CircuitReason.REMOTE_SWITCH_FAULT,
+    "failed_off": CircuitReason.REMOTE_SWITCH_FAULT,
+    "error": CircuitReason.REMOTE_SWITCH_FAULT,
+    "overvoltage": CircuitReason.REMOTE_SWITCH_FAULT,
 }
 
 
@@ -48,31 +48,33 @@ def state_record(circuit: Circuit) -> dict[str, Any] | None:
     return record
 
 
-def not_sent_reason(panel: Panel, circuit: Circuit, direction: Direction) -> str | None:
+def not_sent_reason(panel: Panel, circuit: Circuit, direction: Direction) -> CircuitReason | None:
     """Why nothing would be sent to switch this remote-capable circuit *direction* now,
     checked in a fixed order; None when the request would be sent. Every case that sends
     is one seen in the live test: the handle on, and the remote switch on (to switch off)
     or off (to switch on)."""
     if not panel.online:
-        return "panel_offline"
+        return CircuitReason.PANEL_OFFLINE
     if circuit.locked:
-        return "locked"
+        return CircuitReason.LOCKED
     if circuit.handle != "on":
-        return _HANDLE_REASONS.get(circuit.handle or "", "state_unknown")
+        return _HANDLE_REASONS.get(circuit.handle or "", CircuitReason.STATE_UNKNOWN)
     if circuit.remote in _REMOTE_REASONS:
         return _REMOTE_REASONS[circuit.remote]
     if circuit.remote == "off":
-        return "already_off" if direction == "off" else None
+        return CircuitReason.ALREADY_OFF if direction == "off" else None
     if circuit.remote == "on":
-        return "already_on" if direction == "on" else None
-    return "remote_state_unknown"
+        return CircuitReason.ALREADY_ON if direction == "on" else None
+    return CircuitReason.REMOTE_STATE_UNKNOWN
 
 
 def switching_now(panel: Panel, circuit: Circuit) -> dict[str, Any]:
     """For ``list_panels``: the direction a circuit tool would send now (``can_switch``), or
-    why neither (``cannot_switch_reason``)."""
-    if not circuit.remote_capable:
-        return {"can_switch": None, "cannot_switch_reason": "not_remote_capable"}
+    why neither (``cannot_switch_reason``). A circuit the brand gives no switching key for
+    cannot be switched by this server at all (the tool refuses it), so it is listed as not
+    remote-capable."""
+    if not circuit.remote_capable or circuit.switching_key is None:
+        return {"can_switch": None, "cannot_switch_reason": CircuitReason.NOT_REMOTE_CAPABLE}
     for direction in ("off", "on"):
         if not_sent_reason(panel, circuit, direction) is None:
             return {"can_switch": direction}

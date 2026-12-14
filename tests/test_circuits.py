@@ -1031,3 +1031,52 @@ async def test_an_unexpected_failure_while_watching_still_returns_a_result(cloud
     result = await data(client, "switch_off_circuit", circuit="Sauna")
     assert (result["outcome"], result["reason"]) == ("accepted", "watch_failed")
     assert result["switch_off_warning"] == SENT_WARNING.format(name="Sauna", panel="House Panel")
+
+
+@pytest.mark.parametrize(
+    ("direction", "report", "after"),
+    [
+        ("off", PanelReport(handle="OverloadTrip", remote="RemoteOFF"),
+         {"state": "tripped", "handle": "tripped", "remote": "off", "trip_cause": "overload"}),
+        ("on", PanelReport(handle="ManualOFF", remote="RemoteON"),
+         {"state": "off_at_panel", "handle": "off", "remote": "on"}),
+    ],
+)  # fmt: skip
+async def test_the_asked_remote_state_with_the_handle_not_on_is_not_reported(
+    cloud, client, direction, report, after
+):
+    """The remote switch alone is not the circuit's state: with the handle tripped or off,
+    the circuit carries no power whatever the remote switch shows."""
+    if direction == "on":
+        remotely_off(cloud, SAUNA)
+    cloud.panel_reports[SAUNA] = report
+    result = await data(client, TOOLS[direction], circuit="Sauna")
+    assert (result["outcome"], result["reason"], result["after"]) == (
+        "accepted", "reported_other", after)  # fmt: skip
+
+
+async def test_an_unexpected_failure_after_the_request_went_out_is_unknown_and_warned(
+    cloud, client, caplog
+):
+    cloud.circuit_patch_replies[SAUNA] = [Unexpected]
+    result = await data(client, "switch_off_circuit", circuit="Sauna")
+    assert (result["outcome"], result["reason"]) == ("unknown", "no_answer_from_cloud")
+    assert result["after"] == ON_STATE  # still watched
+    assert result["switch_off_warning"] == SENT_WARNING.format(name="Sauna", panel="House Panel")
+    assert cloud.circuit_patches() == [(SAUNA, OFF)]
+
+
+async def test_a_watch_read_logs_nothing_new(cloud, client, caplog):
+    at_patch(cloud, lambda: cloud.get_replies.__setitem__(HOUSE_LIST[1], [Unexpected]))
+    with caplog.at_level(logging.DEBUG, logger="leviton_mcp"):
+        result = await data(client, "switch_off_circuit", circuit="Sauna")
+    assert result["reason"] == "watch_failed"
+    assert [r for r in caplog.records if r.name.startswith("leviton_mcp.leviton")] == []
+
+
+async def test_list_panels_does_not_offer_a_circuit_the_tool_cannot_send(cloud, client):
+    cloud.circuit(SAUNA)["id"] = "b-30"
+    sauna = listed(await data(client, "list_panels"), "House Panel", "Sauna")
+    assert (sauna["can_switch"], sauna["cannot_switch_reason"]) == (None, "not_remote_capable")
+    assert code_of(await error(client, "switch_off_circuit", circuit="Sauna")) == "INTERNAL"
+    assert sent_nothing(cloud)

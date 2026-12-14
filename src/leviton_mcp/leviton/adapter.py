@@ -22,6 +22,7 @@ from leviton_mcp.brand import (
     NOT_READABLE,
     Circuit,
     CircuitOutcome,
+    CircuitReason,
     CircuitReport,
     CommandReport,
     Device,
@@ -715,7 +716,7 @@ class MyLeviton:
 
         def report(
             outcome: CircuitOutcome,
-            reason: str | None = None,
+            reason: CircuitReason | None = None,
             status: int | None = None,
             watch: _Watch | None = None,
         ) -> CircuitReport:
@@ -735,44 +736,54 @@ class MyLeviton:
         except (HomeError, TimeoutError) as exc:
             code = exc.code if isinstance(exc, HomeError) else errors.TIMEOUT
             _LOGGER.warning("A circuit request was not sent: no token (%s)", code)
-            return report("not_sent", "sign_in_failed")
+            return report("not_sent", CircuitReason.SIGN_IN_FAILED)
         try:
             self._session.check_circuit_request(key, body)  # the client's own guard
         except HomeError as exc:
             _LOGGER.error("A circuit request was not sent: %s", exc.code)
-            return report("not_sent", "not_sendable")
+            return report("not_sent", CircuitReason.NOT_SENDABLE)
         before_first_request()
-        reason: str | None = None
+        reason: CircuitReason | None = None
         status: int | None = None
         try:
             async with asyncio.timeout(limit):
                 reply = await self._session.send_circuit_request(key, body, token, limit)
         except NotSent:
-            return report("not_sent", "could_not_connect")
+            return report("not_sent", CircuitReason.COULD_NOT_CONNECT)
         except (HomeError, TimeoutError) as exc:
             if isinstance(exc, HomeError) and exc.code not in _NO_ANSWER:
                 _LOGGER.error("A circuit request was not sent: %s", exc.code)
-                return report("not_sent", "not_sendable")
-            reason = "no_answer_from_cloud"
+                return report("not_sent", CircuitReason.NOT_SENDABLE)
+            reason = CircuitReason.NO_ANSWER_FROM_CLOUD
+        except Exception as exc:
+            # Anything else once the request was handed over: it may have gone out, so it
+            # is a request without an answer (watched, and warned about). Cancellation is
+            # not an Exception and goes through.
+            _LOGGER.error("A circuit request got no usable answer (%s)", type(exc).__name__)
+            reason = CircuitReason.NO_ANSWER_FROM_CLOUD
         else:
             if reply.status != 200:
                 status = reply.status
                 _LOGGER.warning("My Leviton answered a circuit request with HTTP %d", status)
             if status is not None and 400 <= status <= 499:
-                refusal = {401: "sign_in_rejected", 429: "rate_limited"}.get(status)
-                return report("failed", refusal or "cloud_refused", status)
+                refusal = {401: CircuitReason.SIGN_IN_REJECTED, 429: CircuitReason.RATE_LIMITED}
+                return report("failed", refusal.get(status, CircuitReason.CLOUD_REFUSED), status)
             if status is not None:
-                reason = "cloud_error" if status >= 500 else "answer_not_understood"
+                reason = (
+                    CircuitReason.CLOUD_ERROR
+                    if status >= 500
+                    else CircuitReason.ANSWER_NOT_UNDERSTOOD
+                )
         watch = await self._watch(panel, key, _REQUESTED_STATE[direction])
         if watch.ending == "reported":
             return report("reported", reason, status, watch)
         if reason is not None:
             return report("unknown", reason, status, watch)
         if watch.ending == "other":
-            return report("accepted", "reported_other", None, watch)
+            return report("accepted", CircuitReason.REPORTED_OTHER, None, watch)
         if watch.ending == "read_failed" or watch.last is None:
-            return report("accepted", "watch_failed", None, watch)
-        return report("accepted", "not_reported", None, watch)
+            return report("accepted", CircuitReason.WATCH_FAILED, None, watch)
+        return report("accepted", CircuitReason.NOT_REPORTED, None, watch)
 
     async def _watch(self, panel: Panel, key: str, requested: str) -> _Watch:
         """Read the panel's circuit list about once a second until the circuit (found by
@@ -802,9 +813,8 @@ class MyLeviton:
                             break
                     except TimeoutError:
                         pass  # this read only: the watch goes on
-                    except Exception as exc:  # the request was sent: a result must follow
-                        _LOGGER.error("A circuit watch read failed (%s)", type(exc).__name__)
-                        ending = "read_failed"
+                    except Exception:  # the request was sent: a result must follow
+                        ending = "read_failed"  # nothing logged: watch reads log status only
                         break
                     if seen is not None:
                         last = seen

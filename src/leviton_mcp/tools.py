@@ -289,9 +289,27 @@ def _usage_row(row: UsageRow, rate: float | None) -> dict[str, Any]:
 def _resolve(
     panels: Panels, panel: str | None, circuit: str | None
 ) -> tuple[Panel, Circuit | None]:
-    """The panel and circuit named, matched exactly with case ignored.
+    """The panel and circuit named, for the energy reads. A circuit that is not metered
+    is refused: it has no figures of its own."""
+    found_panel, found = find_circuit(panels, panel, circuit)
+    if found is not None and not found.metered:
+        raise HomeError(
+            errors.NOT_METERED,
+            f"Circuit {found.name!r} is not metered, so it has no figures of its own. "
+            "Nothing is estimated.",
+        )
+    return found_panel, found
 
-    A circuit that is not metered is refused: it has no figures of its own.
+
+def find_circuit(
+    panels: Panels, panel: str | None, circuit: str | None, *, metered_only: bool = False
+) -> tuple[Panel, Circuit | None]:
+    """The panel and circuit named, matched exactly with case ignored, over every panel or
+    only the one named; with no circuit, the panel named (or the first).
+
+    With *metered_only* (the circuit tools), a wrong name lists only the metered circuits:
+    only those can be switched, and a long list of unnamed ordinary positions would hide
+    them.
     """
     candidates = list(panels.panels)
     if panel is not None:
@@ -307,12 +325,18 @@ def _resolve(
         return candidates[0], None
     matches = [(p, c) for p in candidates for c in p.circuits if folded(c.name) == folded(circuit)]
     if not matches:
-        names = listing(c.name for p in candidates for c in p.circuits)
         where = f" in {candidates[0].name}" if panel is not None else ""
-        raise HomeError(
-            errors.UNKNOWN_CIRCUIT,
-            f"No circuit{where} is named {circuit!r}. The circuits are: {names}.",
-        )
+        if metered_only:
+            names = listing(c.name for p in candidates for c in p.circuits if c.metered)
+            there = " there" if panel is not None else ""
+            message = (
+                f"No circuit{where} is named {circuit!r}. The metered circuits{there} are: "
+                f"{names}. list_panels shows every circuit and which can be switched."
+            )
+        else:
+            names = listing(c.name for p in candidates for c in p.circuits)
+            message = f"No circuit{where} is named {circuit!r}. The circuits are: {names}."
+        raise HomeError(errors.UNKNOWN_CIRCUIT, message)
     if len(matches) > 1:
         panel_names = list(dict.fromkeys(p.name for p, _ in matches))
         if len(panel_names) > 1:
@@ -323,13 +347,7 @@ def _resolve(
             )
         raise HomeError(
             errors.AMBIGUOUS_NAME,
-            f"More than one circuit in {panel_names[0]} is named {circuit!r}.",
+            f"More than one circuit in {panel_names[0]} is named {circuit!r}. Rename one in "
+            "the brand's app.",
         )
-    found_panel, found = matches[0]
-    if not found.metered:
-        raise HomeError(
-            errors.NOT_METERED,
-            f"Circuit {found.name!r} is not metered, so it has no figures of its own. "
-            "Nothing is estimated.",
-        )
-    return found_panel, found
+    return matches[0]

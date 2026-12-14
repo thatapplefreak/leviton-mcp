@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 from typing import Literal, Protocol
 
 # Set in the recorder's own tasks: a call made for the recorder must not sign in again
@@ -203,12 +204,49 @@ class CommandReport:
     stopped_by: str | None = None
 
 
+class CircuitReason(StrEnum):
+    """Why a circuit command had its outcome, and why a circuit cannot be switched now.
+    Defined once, so that a misspelt reason fails where it is used, not in a client's
+    result. Each value is the word clients see."""
+
+    # Nothing was sent: the circuit's state (checked in this order).
+    PANEL_OFFLINE = "panel_offline"
+    LOCKED = "locked"
+    TRIPPED = "tripped"
+    OFF_AT_PANEL = "off_at_panel"
+    NOT_REPORTING = "not_reporting"
+    STATE_UNKNOWN = "state_unknown"
+    REMOTE_SWITCH_BUSY = "remote_switch_busy"
+    REMOTE_SWITCH_FAULT = "remote_switch_fault"
+    REMOTE_STATE_UNKNOWN = "remote_state_unknown"
+    ALREADY_OFF = "already_off"
+    ALREADY_ON = "already_on"
+    # Nothing was sent: the request could not go out.
+    SIGN_IN_FAILED = "sign_in_failed"
+    COULD_NOT_CONNECT = "could_not_connect"
+    NOT_SENDABLE = "not_sendable"
+    # The request went out without a proper answer (unknown, or reported anyway).
+    NO_ANSWER_FROM_CLOUD = "no_answer_from_cloud"
+    CLOUD_ERROR = "cloud_error"
+    ANSWER_NOT_UNDERSTOOD = "answer_not_understood"
+    # Refused by the cloud (failed).
+    CLOUD_REFUSED = "cloud_refused"
+    RATE_LIMITED = "rate_limited"
+    SIGN_IN_REJECTED = "sign_in_rejected"
+    # Accepted by the cloud, but the panel did not report the requested state.
+    NOT_REPORTED = "not_reported"
+    REPORTED_OTHER = "reported_other"
+    WATCH_FAILED = "watch_failed"
+    # list_panels only: the circuit cannot be switched remotely at all.
+    NOT_REMOTE_CAPABLE = "not_remote_capable"
+
+
 @dataclass(frozen=True)
 class CircuitReport:
     """What became of one circuit command."""
 
     outcome: CircuitOutcome
-    reason: str | None = None
+    reason: CircuitReason | None = None
     http_status: int | None = None  # the cloud's answer, when a status caused the reason
     reached_cloud: bool = False  # the request was handed to the network
     after: Circuit | None = None  # the circuit as the last usable watch read showed it
