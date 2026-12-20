@@ -34,8 +34,11 @@ _AUTHORIZATION_RE = re.compile(
 )
 _BEARER_RE = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+")
 # A signed token on its own, with no key in front of it: three base64url parts, the
-# first a JSON object.
-_SIGNED_TOKEN_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")
+# first a JSON object. It must not start inside a run of its own characters: a word
+# boundary would let every hyphen in a long run start a new search of the whole run.
+_SIGNED_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"
+)
 # Values that travel in URLs and so end up in access logs: OAuth values, and the
 # brand token that the energy requests carry as ``access_token``.
 _QUERY_RE = re.compile(
@@ -46,6 +49,10 @@ _QUERY_RE = re.compile(
 # Exact secret values learned at runtime (email, password, token). Short values are
 # excluded: replacing them globally would mangle ordinary numbers and words.
 _MIN_LITERAL_LENGTH = 6
+# The most one log record may carry of a single value. A caller can put megabytes into
+# a line (an unknown client ID is logged whole), which fills the journal and keeps a
+# slow formatter busy.
+_MAX_LOGGED_VALUE = 2000
 _known_secrets: set[str] = set()
 
 
@@ -101,7 +108,37 @@ def _scrub_argument(value: object) -> object:
     return redact(value if isinstance(value, str) else str(value))
 
 
+def _clip(value: object, limit: int = _MAX_LOGGED_VALUE) -> object:
+    if isinstance(value, str) and len(value) > limit:
+        return f"{value[:limit]}... [{len(value) - limit} more characters not logged]"
+    return value
+
+
+def _clip_record(record: logging.LogRecord) -> None:
+    """Cut a very long record short. Runs after scrubbing: cutting first could split a
+    token so that what is left of it no longer looks like one."""
+    # Each argument first, so a formatter that reads record.args still finds them all.
+    if isinstance(record.args, tuple):
+        record.args = tuple(_clip(a) for a in record.args)
+    elif isinstance(record.args, dict):
+        record.args = {k: _clip(v) for k, v in record.args.items()}
+    try:
+        message = record.getMessage()
+    except Exception:  # a malformed log call must not break logging
+        message = str(record.msg)
+        record.msg, record.args = message, None
+    if len(message) > 2 * _MAX_LOGGED_VALUE:
+        record.msg, record.args = _clip(message), None
+    if record.exc_text:  # a traceback is long by nature: it gets ten times the room
+        record.exc_text = _clip(record.exc_text, 10 * _MAX_LOGGED_VALUE)
+
+
 def _scrub_record(record: logging.LogRecord) -> None:
+    _scrub_secrets(record)
+    _clip_record(record)
+
+
+def _scrub_secrets(record: logging.LogRecord) -> None:
     try:
         message = record.getMessage()
     except Exception:  # a malformed log call must not break logging

@@ -24,8 +24,10 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
+import fastmcp
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.utilities.logging import configure_logging as configure_fastmcp_logging
 from mcp.types import ToolAnnotations
 from pydantic import Field, WithJsonSchema
 
@@ -508,6 +510,16 @@ def build_server(
     return mcp
 
 
+def _use_plain_library_logging() -> None:
+    """FastMCP's default log handler colours each line with patterns that take quadratic
+    time on a long run of digits or letters, and a caller chooses what some lines hold
+    (an unknown client ID is logged whole): one request could keep the server busy for
+    minutes. Its plain handler does no such work, and the setting keeps it plain if
+    FastMCP configures its logging again."""
+    fastmcp.settings.enable_rich_logging = False
+    configure_fastmcp_logging(level=fastmcp.settings.log_level)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="leviton-mcp", description=__doc__)
     parser.add_argument(
@@ -524,6 +536,7 @@ def main(argv: list[str] | None = None) -> None:
     transport = args.transport or os.environ.get("LEVITON_MCP_TRANSPORT", "stdio")
 
     install_log_scrubbing()
+    _use_plain_library_logging()
     # stdout carries the MCP protocol on stdio, so logs go to stderr.
     logging.basicConfig(
         level=logging.INFO,

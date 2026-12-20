@@ -6,6 +6,7 @@ import hashlib
 import logging
 import re
 import stat
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -177,6 +178,19 @@ def test_main_holds_the_network_libraries_loggers_at_warning(monkeypatch, tmp_pa
     test_main_exits_instead_of_serving_http_unprotected(monkeypatch, tmp_path)
     for name in ("httpx2", "httpcore2", "websockets"):
         assert logging.getLogger(name).level == logging.WARNING, name
+
+
+def test_main_takes_the_library_off_its_slow_log_handler(monkeypatch, tmp_path):
+    """FastMCP's default handler highlights each line with patterns that are quadratic on
+    a long run, and an unauthenticated caller chooses what some lines hold."""
+    test_main_exits_instead_of_serving_http_unprotected(monkeypatch, tmp_path)
+    handlers = logging.getLogger("fastmcp").handlers
+    assert handlers
+    assert all(type(handler) is logging.StreamHandler for handler in handlers), handlers
+    logger = logging.getLogger("fastmcp.test")
+    started = time.monotonic()
+    logger.info("Unregistered client_id=%s", "7" * 200_000)
+    assert time.monotonic() - started < 2
 
 
 def test_missing_oauth_secrets_are_a_clean_error(http_settings):

@@ -170,3 +170,51 @@ def test_a_long_run_of_joined_words_does_not_slow_the_scrubber():
     started = time.monotonic()
     assert redact(text) == text
     assert time.monotonic() - started < 5
+
+
+def test_a_long_run_of_token_like_words_does_not_slow_the_scrubber():
+    text = "eyJaaaaaaaa-" * 100_000
+    started = time.monotonic()
+    redact(text)
+    assert time.monotonic() - started < 5
+
+
+def test_a_signed_token_is_scrubbed_wherever_it_follows_a_separator():
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJlLXBhcnQ"
+    for before in (" ", '"', "=", "(", "#fragment="):
+        assert jwt not in redact(f"x{before}{jwt}"), before
+
+
+def test_a_very_long_log_record_is_cut_short(caplog):
+    # Whatever a caller sends can end up in a log line. One line must not be able to
+    # fill the journal or keep a slow formatter busy.
+    install_log_scrubbing()
+    logger = logging.getLogger("leviton_mcp.test")
+    with caplog.at_level(logging.INFO, logger="leviton_mcp.test"):
+        logger.info("Unregistered client_id=%s", "a" * 500_000)
+        logger.info("b" * 500_000)
+    for record in caplog.records[-2:]:
+        message = record.getMessage()
+        assert len(message) < 5_000
+        assert "more characters not logged" in message
+
+
+def test_a_long_argument_is_cut_short_without_losing_the_other_arguments(caplog):
+    install_log_scrubbing()
+    logger = logging.getLogger("uvicorn.access.test")
+    with caplog.at_level(logging.INFO, logger="uvicorn.access.test"):
+        logger.info(
+            '%s - "%s %s HTTP/%s" %d', "127.0.0.1:5555", "GET", "/" + "9" * 100_000, "1.1", 404
+        )
+    record = caplog.records[-1]
+    assert isinstance(record.args, tuple) and len(record.args) == 5 and record.args[4] == 404
+    assert len(record.getMessage()) < 5_000
+
+
+def test_an_ordinary_record_is_not_cut(caplog):
+    install_log_scrubbing()
+    logger = logging.getLogger("leviton_mcp.test")
+    line = "Tool list_devices: ok " + "x" * 1_500
+    with caplog.at_level(logging.INFO, logger="leviton_mcp.test"):
+        logger.info(line)
+    assert caplog.records[-1].getMessage() == line
