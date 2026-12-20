@@ -185,7 +185,12 @@ def _scrub_secrets(record: logging.LogRecord) -> None:
                 scrubbed = {k: _scrub_argument(v) for k, v in record.args.items()}
             if scrubbed is not None:
                 rendered = str(record.msg) % scrubbed
-                if rendered != clean:
+                # uvicorn's access formatter raises without its five arguments. Each
+                # of them is whole in itself (a secret in the path cannot continue in
+                # the next argument), so there the scrubbed arguments are kept even
+                # when the whole line reads differently: a path ending in "?token="
+                # makes the template's own ' HTTP/1.1"' look like the value.
+                if rendered != clean and record.name != "uvicorn.access":
                     scrubbed = None
         except Exception:
             scrubbed = None

@@ -238,6 +238,46 @@ def test_two_long_arguments_are_cut_short_without_losing_the_arguments(caplog):
     assert len(formatted) < 5_000 and "404" in formatted
 
 
+@pytest.mark.parametrize(
+    "path", ["/mcp?token=", "/x?password=", "/x?q=Bearer", "/x/authorization:"]
+)
+def test_an_access_line_whose_path_ends_in_a_key_keeps_its_arguments(path):
+    # The template's own ' HTTP/1.1"' reads as that key's value in the whole line.
+    from uvicorn.logging import AccessFormatter
+
+    install_log_scrubbing()
+    record = logging.getLogger("uvicorn.access").makeRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        0,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:5555", "GET", path, "1.1", 401),
+        None,
+    )
+    assert isinstance(record.args, tuple) and len(record.args) == 5
+    formatted = AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s').format(
+        record
+    )
+    assert f"GET {path} HTTP/1.1" in formatted and "401" in formatted
+
+
+def test_an_access_line_still_has_a_real_value_in_its_path_scrubbed():
+    install_log_scrubbing()
+    record = logging.getLogger("uvicorn.access").makeRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        0,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:5555", "GET", "/cb?code=abc123def456&state=zyx987wvu654&token=", "1.1", 200),
+        None,
+    )
+    message = record.getMessage()
+    assert "abc123def456" not in message and "zyx987wvu654" not in message
+    assert isinstance(record.args, tuple) and len(record.args) == 5
+
+
 def test_a_long_traceback_keeps_its_last_line(caplog):
     install_log_scrubbing()
     logger = logging.getLogger("leviton_mcp.test")
