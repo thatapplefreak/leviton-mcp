@@ -3,6 +3,9 @@ name = "leviton-mcp"
 version = "0.1.0"
 description = "MCP server for the lights, fans, appliances and energy use of one home, through My Leviton"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Byron Zaharako" }]
 requires-python = ">=3.14"
 keywords = ["mcp", "model-context-protocol", "leviton", "my-leviton", "fastmcp"]
 classifiers = [
@@ -18,6 +21,10 @@ dependencies = [
     "httpx2>=2.18.1",  # already a FastMCP dependency; used directly for My Leviton
     "websockets>=17.4",  # already a FastMCP dependency; used directly for the live connection
 ]
+
+[project.urls]
+Repository = "https://github.com/thatapplefreak/leviton-mcp"
+Issues = "https://github.com/thatapplefreak/leviton-mcp/issues"
 
 [project.scripts]
 leviton-mcp = "leviton_mcp.server:main"

@@ -731,3 +731,7 @@ scrubbing come from this project's sibling,
 
 Leviton, My Leviton and Decora Smart are trademarks of Leviton Manufacturing Co., Inc.
 This project is not affiliated with or endorsed by Leviton.
+
+## License
+
+[MIT](LICENSE).
