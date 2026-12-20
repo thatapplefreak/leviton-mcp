@@ -13,12 +13,12 @@ from .conftest import no_op
 
 FAKE_OP_TOKEN = "ops_" + "x" * 40
 VAULT = {
-    "op://Automation/Leviton/username": EMAIL,
-    "op://Automation/Leviton/password": PASSWORD,
+    "op://Vault/My-Leviton/username": EMAIL,
+    "op://Vault/My-Leviton/password": PASSWORD,
 }
 REFERENCES = (
-    "LEVITON_EMAIL=op://Automation/Leviton/username\n"
-    "LEVITON_PASSWORD=op://Automation/Leviton/password\n"
+    "LEVITON_EMAIL=op://Vault/My-Leviton/username\n"
+    "LEVITON_PASSWORD=op://Vault/My-Leviton/password\n"
 )
 
 
@@ -110,8 +110,8 @@ def test_op_gets_the_token_in_its_environment_not_argv(monkeypatch):
         return type("Done", (), {"returncode": 0, "stdout": "value", "stderr": ""})()
 
     monkeypatch.setattr(secret_sources.subprocess, "run", fake_run)
-    assert secret_sources.op_read("op://Automation/Leviton/password", FAKE_OP_TOKEN) == "value"
-    assert seen["argv"] == ["op", "read", "--no-newline", "op://Automation/Leviton/password"]
+    assert secret_sources.op_read("op://Vault/My-Leviton/password", FAKE_OP_TOKEN) == "value"
+    assert seen["argv"] == ["op", "read", "--no-newline", "op://Vault/My-Leviton/password"]
     assert seen["env"]["OP_SERVICE_ACCOUNT_TOKEN"] == FAKE_OP_TOKEN
 
 

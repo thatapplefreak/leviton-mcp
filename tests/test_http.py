@@ -188,7 +188,7 @@ def test_missing_oauth_secrets_are_a_clean_error(http_settings):
 def test_oauth_secrets_resolve_like_the_others_and_are_scrubbed(http_settings):
     env = {
         "LEVITON_MCP_GITHUB_CLIENT_ID": "Ov23liFAKE",
-        "LEVITON_MCP_GITHUB_CLIENT_SECRET": "op://automation/leviton-mcp/client secret",
+        "LEVITON_MCP_GITHUB_CLIENT_SECRET": "op://example-vault/oauth-app/client secret",
     }
     secrets = load_oauth_secrets(http_settings, env, lambda ref, token=None: FAKE_CLIENT_SECRET)
     assert secrets.client_secret == FAKE_CLIENT_SECRET
