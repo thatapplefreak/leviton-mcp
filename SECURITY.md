@@ -36,6 +36,10 @@ pull request. Redact logs before pasting them.
   nginx and GitHub. Report those to their owners.
 - Anything that needs the account the server runs as, root on its machine, or its
   1Password vault.
+- The owner approving a sign-in they did not start. Anyone can start one, and the
+  consent page for it is genuine; the README says to approve only a sign-in you opened
+  yourself ("Only approve a sign-in you started"). A way to complete a sign-in
+  *without* the owner's approval does count.
 - What a signed-in assistant chooses to do with the tools. There is no setting that
   turns commands off: every client you connect can send them.
 

@@ -168,9 +168,22 @@ A Tailscale machine has one public name, so two servers on one machine have to s
 it. See [Sharing one host name](#sharing-one-host-name) below
 ([ADR 0005](docs/adr/0005-one-host-name-shared-through-a-reverse-proxy.md)).
 
-**Who gets in.** One GitHub account, matched by numeric ID *and* login, checked at
-sign-in and again on every request. A signed-in client can only be sent back to an
-address on a fixed list (Claude's callback URLs and loopback ports by default).
+**Who gets in.** One GitHub account, matched by numeric ID *and* login, checked on
+every request. A signed-in client can only be sent back to an address on a fixed list
+(Claude's callback URLs and loopback ports by default).
+
+**Only approve a sign-in you started.** Anyone who knows the address can start a
+sign-in, because MCP clients register themselves, and the callback addresses on the
+list are shared by every user of that client. If someone sends you a link to this
+server's consent page and you approve it, their client may get every tool. The page
+is on your own host and names a client you know, so it looks genuine. Approve one only
+when you opened it yourself, from your own client, moments before. Nothing in the
+server enforces this.
+
+**Signing every client out.** A token this server issues lasts a year and cannot be
+revoked one at a time. To end them all: stop the service, delete
+`~/.local/state/leviton-mcp/oauth_signing_key` and the `oauth` directory beside it,
+and start it again. Every client then has to sign in again.
 
 Settings go in `~/.config/leviton-mcp/server.env`, copied from
 [`deploy/server.env.example`](deploy/server.env.example). No secrets belong there.
