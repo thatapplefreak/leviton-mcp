@@ -607,3 +607,233 @@ async def test_the_public_host_loopback_and_own_origin_reach_sign_in(app, header
             "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=headers
         )
     assert reply.status_code == 401  # past the host rules, stopped at sign-in
+
+
+# --- sign-in, start to finish, with GitHub stubbed -------------------------------------------
+
+CLAUDE_CALLBACK = "https://claude.ai/api/mcp/auth_callback"
+CODE_VERIFIER = "v" * 64
+
+
+class FakeGitHub:
+    """Stands in for GitHub's token endpoint: any code buys the same GitHub token."""
+
+    async def fetch_token(self, url, **params):
+        return {"access_token": "gho_upstream", "token_type": "bearer", "scope": "read:user"}
+
+    async def aclose(self):
+        pass
+
+
+def sign_in_app(monkeypatch, brand, settings, *, login=ALLOWED_LOGIN, user_id=ALLOWED_ID):
+    """The app, with GitHub saying that `login` is the account that signed in."""
+    auth = http.build_auth(settings, OAuthSecrets("Ov23liFAKE", FAKE_CLIENT_SECRET), "k" * 64)
+    monkeypatch.setattr(auth, "_create_upstream_oauth_client", FakeGitHub)
+
+    async def upstream(self, token):
+        return github_identity(login, user_id) if token == "gho_upstream" else None
+
+    monkeypatch.setattr(GitHubTokenVerifier, "verify_token", upstream)
+    return auth, http.http_app(build_server(brand, settings, auth), settings)
+
+
+async def start_sign_in(web, client_id, callback=CLAUDE_CALLBACK):
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(CODE_VERIFIER.encode()).digest())
+    return await web.get(
+        "/authorize",
+        params={
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": callback,
+            "code_challenge": challenge.rstrip(b"=").decode(),
+            "code_challenge_method": "S256",
+            "state": "made-up-state",
+        },
+    )
+
+
+async def sign_in(web, client_id):
+    """Every step a client and a browser take. Returns the code and the token reply."""
+    started = await start_sign_in(web, client_id)
+    assert started.status_code == 302, started.text
+    query = parse_qs(urlsplit(started.headers["location"]).query)
+    page = await web.get("/consent", params=query)
+    fields = dict(re.findall(r'name="(txn_id|csrf_token)" value="([^"]*)"', page.text))
+    approved = await web.post("/consent", data=fields | {"action": "approve"})
+    transaction = parse_qs(urlsplit(approved.headers["location"]).query)["state"][0]
+    back = await web.get("/auth/callback", params={"code": "from-github", "state": transaction})
+    assert back.status_code == 302, back.text
+    code = parse_qs(urlsplit(back.headers["location"]).query)["code"][0]
+    return code, await redeem(web, client_id, code)
+
+
+async def redeem(web, client_id, code):
+    return await web.post(
+        "/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": CLAUDE_CALLBACK,
+            "client_id": client_id,
+            "code_verifier": CODE_VERIFIER,
+        },
+    )
+
+
+async def registration_lifetime(auth, client_id) -> float | None:
+    _, seconds = await auth._client_store.ttl(key=client_id)
+    return seconds
+
+
+async def test_the_allowed_account_signs_in_and_its_token_is_accepted(
+    monkeypatch, brand, http_settings
+):
+    auth, app = sign_in_app(monkeypatch, brand, http_settings)
+    async with serving(app) as web:
+        client_id = (await web.post("/register", json=registration(CLAUDE_CALLBACK))).json()[
+            "client_id"
+        ]
+        _, reply = await sign_in(web, client_id)
+        assert reply.status_code == 200, reply.text
+        token = reply.json()["access_token"]
+        called = await web.post("/mcp", json={}, headers={"Authorization": f"Bearer {token}"})
+        assert called.status_code != 401
+
+
+async def test_another_github_account_is_given_no_token(monkeypatch, brand, http_settings):
+    """The library would issue one and leave the refusal to the first request."""
+    auth, app = sign_in_app(monkeypatch, brand, http_settings, login="someone-else", user_id=7)
+    issued = []
+    issuer = auth.jwt_issuer
+    monkeypatch.setattr(issuer, "issue_access_token", lambda **kw: issued.append(kw))
+    async with serving(app) as web:
+        client_id = (await web.post("/register", json=registration(CLAUDE_CALLBACK))).json()[
+            "client_id"
+        ]
+        code, reply = await sign_in(web, client_id)
+        assert reply.status_code == 401, reply.text  # how the library answers invalid_grant
+        assert reply.json()["error"] == "invalid_grant"
+        assert "access_token" not in reply.text
+        # The code is spent, so it cannot be tried again once the account is allowed.
+        assert (await redeem(web, client_id, code)).status_code == 401
+        assert await auth._code_store.get(key=code) is None
+    assert issued == []
+
+
+async def test_a_registration_nobody_signs_in_with_lasts_a_day(monkeypatch, brand, http_settings):
+    auth, app = sign_in_app(monkeypatch, brand, http_settings, login="someone-else", user_id=7)
+    async with serving(app) as web:
+        client_id = (await web.post("/register", json=registration(CLAUDE_CALLBACK))).json()[
+            "client_id"
+        ]
+        day = http.UNUSED_REGISTRATION_SECONDS
+        assert day == 24 * 60 * 60
+        assert day - 60 < await registration_lifetime(auth, client_id) <= day
+        # A sign-in that is refused does not make it last longer.
+        await sign_in(web, client_id)
+        assert await registration_lifetime(auth, client_id) <= day
+
+
+async def test_a_registration_the_owner_signed_in_with_outlasts_its_token(
+    monkeypatch, brand, http_settings
+):
+    auth, app = sign_in_app(monkeypatch, brand, http_settings)
+    async with serving(app) as web:
+        client_id = (await web.post("/register", json=registration(CLAUDE_CALLBACK))).json()[
+            "client_id"
+        ]
+        _, reply = await sign_in(web, client_id)
+        assert reply.json()["expires_in"] <= 366 * 24 * 60 * 60
+        kept = await registration_lifetime(auth, client_id)
+        assert reply.json()["expires_in"] < kept <= http.SIGNED_IN_REGISTRATION_SECONDS
+
+
+# --- clients that name themselves by a URL ---------------------------------------------------
+
+CLAUDE_CLIENT_ID = "https://claude.ai/oauth/mcp-oauth-client-metadata"
+
+
+@pytest.fixture
+def fetched(monkeypatch):
+    """Every URL the server tried to fetch a client's description from."""
+    from fastmcp.server.auth.cimd import CIMDDocument, CIMDFetcher
+
+    urls = []
+
+    async def fetch(self, url):
+        urls.append(url)
+        return CIMDDocument(client_id=url, client_name="Claude", redirect_uris=[CLAUDE_CALLBACK])
+
+    monkeypatch.setattr(CIMDFetcher, "fetch", fetch)
+    return urls
+
+
+async def test_claude_may_name_itself_by_its_own_url(app, fetched):
+    async with serving(app) as web:
+        started = await start_sign_in(web, CLAUDE_CLIENT_ID)
+    assert started.status_code == 302
+    assert started.headers["location"].startswith(f"{BASE_URL}/consent?")
+    assert fetched == [CLAUDE_CLIENT_ID]
+
+
+@pytest.mark.parametrize(
+    "client_id",
+    [
+        "https://evil.example/client.json",
+        "https://claude.ai.evil.example/oauth/mcp-oauth-client-metadata",
+        "https://claude.ai@evil.example/oauth/mcp-oauth-client-metadata",
+        "https://claude.ai:8443/oauth/mcp-oauth-client-metadata",
+        "https://www.cursor.com/agents/mcp/client.json",  # Grok Bot is not enabled here
+        "https://localhost/client.json",
+        "https://[::1/client.json",
+    ],
+)
+async def test_a_client_url_on_any_other_host_is_never_fetched(app, fetched, client_id):
+    async with serving(app) as web:
+        started = await start_sign_in(web, client_id)
+        token = await redeem(web, client_id, "made-up-code")
+    assert started.status_code == 400
+    assert token.status_code in (400, 401)
+    assert fetched == []
+
+
+def test_the_hosts_a_client_url_may_be_on_follow_the_callback_list(http_settings):
+    assert http.client_id_hosts(http_settings) == {"claude.ai", "claude.com"}
+    more = dataclasses.replace(
+        http_settings,
+        allow_grokbot=True,
+        extra_redirect_uris=("https://Assistant.Example:8443/cb", "myapp://callback"),
+    )
+    assert http.client_id_hosts(more) == {
+        "claude.ai",
+        "claude.com",
+        "www.cursor.com",
+        "assistant.example:8443",
+    }
+
+
+# --- an address that ends in a slash ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/mcp/", "/authorize/", "/token/", "/register/", "/consent/", "/auth/callback/", "/mcp//"],
+)
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_an_address_ending_in_a_slash_is_not_found(brand, prefixed_settings, path, method):
+    """Not a redirect: under a prefix, the redirect names the same path at the root, and a
+    client that followed it would hand its token to the other server."""
+    async with serving(app_for(brand, prefixed_settings)) as web:
+        reply = await web.request(method, path, headers={"Authorization": "Bearer made-up"})
+    assert reply.status_code == 404
+    assert "location" not in reply.headers
+
+
+def test_serving_refuses_an_address_ending_in_a_slash_too(monkeypatch, brand, http_settings):
+    """`run_http` builds its own app, so it has to be told as well."""
+    auth = http.build_auth(http_settings, OAuthSecrets("Ov23liFAKE", FAKE_CLIENT_SECRET), "k" * 64)
+    server = build_server(brand, http_settings, auth)
+    served = {}
+    monkeypatch.setattr(server, "run", lambda **kwargs: served.update(kwargs))
+    http.run_http(server, http_settings)
+    assert [m.cls for m in served["middleware"]] == [http.RefuseTrailingSlash]

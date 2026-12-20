@@ -19,7 +19,7 @@ The server used to refuse a base URL with a path. It now accepts a plain path pr
 
 Every public request to either server now passes through nginx: if it stops, both are unreachable from outside. `subaru-mcp` is neither changed nor aware of the proxy, and is served at the root exactly as before.
 
-Three sign-in discovery addresses fall outside the prefix, because RFC 9728 and RFC 8414 put `.well-known` before the path (the third is the OpenID alias of the second). The proxy needs a rule for each, or those requests go to `subaru-mcp`, which cannot answer for this server. A client that ignores the path when it looks for sign-in details would be given `subaru-mcp`'s details and cannot use this server. The proxy also has to refuse an address under the prefix that ends in a slash: the server answers one with a redirect that has lost the prefix.
+Three sign-in discovery addresses fall outside the prefix, because RFC 9728 and RFC 8414 put `.well-known` before the path (the third is the OpenID alias of the second). The proxy needs a rule for each, or those requests go to `subaru-mcp`, which cannot answer for this server. A client that ignores the path when it looks for sign-in details would be given `subaru-mcp`'s details and cannot use this server. The proxy also has to refuse an address under the prefix that ends in a slash: the server answered one with a redirect that had lost the prefix. (Since 2026-12-20 the server answers 404 for such an address itself, and the proxy rule stays as a second guard.)
 
 The GitHub OAuth app's callback URL carries the prefix. A prefix that is one of the server's own addresses, such as `/auth` or `/token`, is refused, because it would take that address away from the server at the root.
 

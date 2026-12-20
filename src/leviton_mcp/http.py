@@ -5,8 +5,9 @@ HTTPS to it. Nothing here starts or configures the tunnel.
 
 Access model: this server is an OAuth proxy in front of one GitHub OAuth app.
 An MCP client is sent to GitHub to sign in, and gets a token from this server
-only if the GitHub account is the single allowed one. That check runs again on
-every request, so removing the account from the allowlist cuts access at once.
+only if the GitHub account is the single allowed one. GitHub is asked again on
+every request, with a passed answer remembered for five minutes: a token stops
+working within five minutes of this app losing its access to the account.
 """
 
 from __future__ import annotations
@@ -23,7 +24,13 @@ import fastmcp
 from fastmcp import FastMCP
 from fastmcp.server.auth import OAuthProxy
 from fastmcp.server.auth.auth import AccessToken
+from fastmcp.server.auth.cimd import CIMDClientManager
 from fastmcp.server.auth.providers.github import GitHubTokenVerifier
+from mcp.server.auth.provider import AuthorizationCode, TokenError
+from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from starlette.middleware import Middleware
+from starlette.responses import PlainTextResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from leviton_mcp import errors
 from leviton_mcp.config import HTTP_HOST, Settings
@@ -154,6 +161,115 @@ class AllowlistedGitHubVerifier(GitHubTokenVerifier):
         return verified
 
 
+# Registering a client needs no sign-in, so a registration nobody signs in with is
+# dropped after a day: otherwise anyone could add to the state directory for good.
+UNUSED_REGISTRATION_SECONDS = 24 * 60 * 60
+# Once a client has signed in, its registration outlives its token (a year), so the
+# client can sign in again when the token runs out. Each sign-in restarts this.
+SIGNED_IN_REGISTRATION_SECONDS = 400 * 24 * 60 * 60
+
+
+def client_id_hosts(settings: Settings) -> frozenset[str]:
+    """Hosts a URL client ID may be on: the https hosts sign-in may already return to."""
+    hosts = set()
+    for uri in allowed_redirect_uris(settings):
+        parts = urlsplit(uri)
+        if parts.scheme == "https" and parts.netloc and "@" not in parts.netloc:
+            hosts.add(parts.netloc.lower())
+    return frozenset(hosts)
+
+
+class KnownHostClientIds(CIMDClientManager):
+    """URL client IDs, accepted only from the hosts a signed-in client may return to.
+
+    A client may name itself by a URL, which the server then fetches before anyone has
+    signed in. Left open, anyone could make this machine call an address they chose,
+    which tells them where it lives. Claude names itself this way, from its own host.
+    """
+
+    def __init__(self, hosts: frozenset[str], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._hosts = hosts
+
+    def is_cimd_client_id(self, client_id: str) -> bool:
+        if not super().is_cimd_client_id(client_id):
+            return False
+        try:
+            netloc = urlsplit(client_id).netloc
+        except ValueError:
+            return False
+        return netloc.lower() in self._hosts
+
+    async def get_client(self, client_id_url: str) -> Any:
+        if not self.is_cimd_client_id(client_id_url):
+            return None
+        return await super().get_client(client_id_url)
+
+
+class HomeOAuthProxy(OAuthProxy):
+    """The sign-in library's proxy, with three things tightened for a server that one
+    person uses and anyone on the internet can reach."""
+
+    def __init__(self, *, client_id_hosts: frozenset[str], **kwargs: Any) -> None:
+        super().__init__(client_registration_ttl_seconds=UNUSED_REGISTRATION_SECONDS, **kwargs)
+        library = self._cimd_manager
+        if library is None:  # the library stopped building one: do not serve half-protected
+            raise HomeError(errors.AUTH_NOT_CONFIGURED, "URL client IDs could not be limited.")
+        self._cimd_manager = KnownHostClientIds(
+            client_id_hosts,
+            default_scope=library.default_scope,
+            valid_scopes=library.valid_scopes,
+            allowed_redirect_uri_patterns=library.allowed_redirect_uri_patterns,
+        )
+
+    async def exchange_authorization_code(
+        self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
+    ) -> OAuthToken:
+        """Issue a token only to the allowed account.
+
+        The library issues one to whoever completes a GitHub sign-in and leaves the
+        refusal to the first request. Checking here means a stranger's sign-in leaves
+        no token behind, and their registration is dropped after a day.
+        """
+        code = await self._code_store.get(key=authorization_code.code)
+        if code is not None:
+            upstream = code.idp_tokens.get("access_token")
+            if not upstream or await self._token_validator.verify_token(upstream) is None:
+                await self._code_store.delete(key=authorization_code.code)
+                raise TokenError(
+                    "invalid_grant", "GitHub did not confirm an account this server allows."
+                )
+        return await super().exchange_authorization_code(client, authorization_code)
+
+    async def _renew_client_registration(self, client: OAuthClientInformationFull) -> None:
+        if client.client_id is None:
+            return
+        stored = await self._client_store.get(key=client.client_id)
+        if stored is None or stored.cimd_document is not None:
+            return
+        await self._client_store.put(
+            key=client.client_id, value=stored, ttl=SIGNED_IN_REGISTRATION_SECONDS
+        )
+
+
+class RefuseTrailingSlash:
+    """Answer 404 for an address that ends in a slash.
+
+    The web framework would answer with a redirect to the address without the slash,
+    written without the prefix a reverse proxy stripped. A client that followed it
+    would send its next request, token included, to whatever is served at the root.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["path"].endswith("/") and scope["path"] != "/":
+            await PlainTextResponse("Not Found", status_code=404)(scope, receive, send)
+            return
+        await self._app(scope, receive, send)
+
+
 # A path on the base URL is a prefix a reverse proxy strips before forwarding, so that
 # several servers can share one host name on port 443: plain segments only.
 _PREFIX = re.compile(r"(/[A-Za-z0-9][A-Za-z0-9_-]*)+")
@@ -252,7 +368,8 @@ def build_auth(settings: Settings, oauth: OAuthSecrets, signing_key: str) -> OAu
     ensure_private_dir(settings.oauth_state_dir)
     fastmcp.settings.home = settings.oauth_state_dir
 
-    return OAuthProxy(
+    return HomeOAuthProxy(
+        client_id_hosts=client_id_hosts(settings),
         upstream_authorization_endpoint=GITHUB_AUTHORIZE,
         upstream_token_endpoint=GITHUB_TOKEN,
         upstream_client_id=oauth.client_id,
@@ -290,9 +407,13 @@ def host_rules(settings: Settings) -> dict[str, Any]:
     }
 
 
+def _middleware() -> list[Middleware]:
+    return [Middleware(RefuseTrailingSlash)]
+
+
 def http_app(server: FastMCP, settings: Settings) -> Any:
     """The ASGI app, as served. Used by tests to exercise it without a socket."""
-    return server.http_app(path=MCP_PATH, **host_rules(settings))
+    return server.http_app(path=MCP_PATH, middleware=_middleware(), **host_rules(settings))
 
 
 def run_http(server: FastMCP, settings: Settings) -> None:
@@ -317,5 +438,6 @@ def run_http(server: FastMCP, settings: Settings) -> None:
         port=settings.http_port,
         path=MCP_PATH,
         show_banner=False,
+        middleware=_middleware(),
         **host_rules(settings),
     )

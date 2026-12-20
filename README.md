@@ -168,9 +168,16 @@ A Tailscale machine has one public name, so two servers on one machine have to s
 it. See [Sharing one host name](#sharing-one-host-name) below
 ([ADR 0005](docs/adr/0005-one-host-name-shared-through-a-reverse-proxy.md)).
 
-**Who gets in.** One GitHub account, matched by numeric ID *and* login, checked on
-every request. A signed-in client can only be sent back to an address on a fixed list
-(Claude's callback URLs and loopback ports by default).
+**Who gets in.** One GitHub account, matched by numeric ID *and* login. Only that
+account is given a token, and the account is checked again on every request. A
+signed-in client can only be sent back to an address on a fixed list (Claude's callback
+URLs and loopback ports by default).
+
+**What anyone can do without signing in.** Register a client and start a sign-in,
+nothing more. A registration nobody signs in with is dropped after a day. A client may
+name itself by a URL instead of registering, which makes the server fetch that URL; it
+does so only for a URL on an `https` host from the callback list (Claude names itself
+this way, from `claude.ai`).
 
 **Only approve a sign-in you started.** Anyone on the internet can start a sign-in:
 the host name is public, MCP clients register themselves, and the callback addresses
@@ -197,7 +204,7 @@ Settings go in `~/.config/leviton-mcp/server.env`, copied from
 | `LEVITON_MCP_PORT` | Loopback port. Default `8766`. |
 | `LEVITON_MCP_GITHUB_LOGIN`, `LEVITON_MCP_GITHUB_USER_ID` | The allowed account. `gh api user --jq .id` prints the ID. |
 | `LEVITON_MCP_ALLOW_GROKBOT` | `true` also accepts Grok Bot's sign-in callbacks. |
-| `LEVITON_MCP_EXTRA_REDIRECT_URIS` | Exact callback URLs for other clients, comma-separated. Wildcards, credentials and non-local `http` are refused at start. |
+| `LEVITON_MCP_EXTRA_REDIRECT_URIS` | Exact callback URLs for other clients, comma-separated. Wildcards, credentials and non-local `http` are refused at start. The host of an `https` callback may also name clients by URL. |
 
 Secrets (in `secrets.env`): `LEVITON_MCP_GITHUB_CLIENT_ID` and
 `LEVITON_MCP_GITHUB_CLIENT_SECRET`. The key that signs this server's own tokens is
@@ -263,8 +270,9 @@ What the proxy has to do for this server:
   the other server, which cannot answer for this one. A test pins the three addresses
   against the server itself.
 - **Refuse any address under the prefix that ends in a slash, and the bare prefix.**
-  Asked for `/mcp/`, the server answers with a redirect that has lost the prefix; a
-  client that follows it sends its next request, token included, to the other server.
+  A redirect from `/mcp/` to `/mcp` would be written without the prefix, and a client
+  that followed it would send its next request, token included, to the other server.
+  The server answers 404 for such an address itself; the proxy rule is a second guard.
 - **Pass streams through unbuffered**, with long read and send timeouts: MCP answers
   can be long streams.
 
