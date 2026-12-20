@@ -1,0 +1,28 @@
+# systemd user unit: nginx on loopback in front of the MCP servers on this machine, so
+# they can share one public host name on port 443. See mcp-proxy.nginx.conf.
+# nginx comes from Homebrew (`brew install nginx`), so no root is needed anywhere.
+#   systemctl --user link ~/code/leviton-mcp/deploy/mcp-proxy.service
+#   systemctl --user enable --now mcp-proxy
+# After editing the nginx file:  systemctl --user reload mcp-proxy
+# Logs: journalctl --user -u mcp-proxy -f
+[Unit]
+Description=mcp-proxy: nginx on loopback in front of the MCP servers
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# nginx keeps its pid file and temporary files here: /run/user/<uid>/mcp-proxy.
+RuntimeDirectory=mcp-proxy
+ExecStartPre=/home/linuxbrew/.linuxbrew/bin/nginx -t -q -p %t/mcp-proxy/ -e stderr -c %h/code/leviton-mcp/deploy/mcp-proxy.nginx.conf
+ExecStart=/home/linuxbrew/.linuxbrew/bin/nginx -p %t/mcp-proxy/ -e stderr -c %h/code/leviton-mcp/deploy/mcp-proxy.nginx.conf -g "daemon off;"
+# Test the file first: sent a broken one, nginx keeps the old rules and reports success.
+ExecReload=/home/linuxbrew/.linuxbrew/bin/nginx -t -q -p %t/mcp-proxy/ -e stderr -c %h/code/leviton-mcp/deploy/mcp-proxy.nginx.conf
+ExecReload=/bin/kill -HUP $MAINPID
+# Every public request to every server passes through here, so always come back.
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

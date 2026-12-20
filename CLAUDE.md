@@ -4,7 +4,7 @@ An MCP server that lets the owner's AI assistants control the lights, fans and a
 
 This file is the standing brief for AI coding assistants working in this repository. The rules below are not suggestions. Use the words in `GLOSSARY.md`; decision records are in `docs/adr/`.
 
-**Status:** all four steps are implemented. Device commands were checked against two real devices on 2026-12-12. The always-on connection has recorded real changes, and a reconnect and a token renewal were exercised live (2026-12-13 and 2026-12-14). The circuit requests were confirmed by hand on 2026-12-14, and the server's own circuit tools passed live check LC1 on one circuit on 2026-12-20. The remaining live checks are listed in the README and the open issues (#6, #8, #10).
+**Status:** all four steps are implemented. Device commands were checked against two real devices on 2026-12-12. The always-on connection has recorded real changes, and a reconnect and a token renewal were exercised live (2026-12-13 and 2026-12-14). The circuit requests were confirmed by hand on 2026-12-14, and the server's own circuit tools passed live check LC1 on one circuit on 2026-12-20. Remote access went live on 2026-12-20: Claude signed in through the shared host name. The remaining live checks are listed in the README and the open issues (#6, #8, #10).
 
 ## Scope and build order
 
@@ -22,6 +22,7 @@ Not in scope: rules that run on their own inside the server, Leviton scenes and 
 - Standalone service built like `subaru-mcp`: Python with `uv`, FastMCP over streamable HTTP plus a stdio entry point, a systemd user service bound to localhost, GitHub sign-in limited to the owner's account, a Tailscale Funnel, 1Password for secrets.
 - Copy `subaru-mcp`'s generic parts (sign-in, secrets loading, log scrubbing, limits, CI). Do not change `subaru-mcp` and do not create a shared library.
 - Clients: the Claude connector and Grok Bot over HTTPS, and Claude Code locally.
+- Public address: Claude connects on port 443 only, and the machine has one public name, which `subaru-mcp` already uses. So nginx on loopback sits in front of both servers and this one is served under the path `/leviton` (`docs/adr/0005`, `deploy/mcp-proxy.nginx.conf`). The base URL carries that prefix; the address clients use is the base URL plus `/mcp`. Do not move `subaru-mcp` off the root.
 - Tools and wording are brand-neutral. All Leviton code sits behind one internal interface. No plugin system and no multi-brand settings (`docs/adr/0001`).
 - The server signs in with the owner's own My Leviton login for now.
 
@@ -67,7 +68,6 @@ Not in scope: rules that run on their own inside the server, Leviton scenes and 
 ## Open items
 
 - No reliable sign exists that a device applied a command: a live test on 2026-12-12 showed the device's own message arrives only when its signal-strength reading changes. Results report cloud acceptance only (`docs/adr/0004`).
-- Public address: the funnel as documented serves only `subaru-mcp`. This server needs its own port or path, and its own GitHub OAuth app, which the owner creates.
 - How accurate the stored draw readings are has not been checked.
 - A separate, limited My Leviton account for the server: revisit after testing one against the real service.
 

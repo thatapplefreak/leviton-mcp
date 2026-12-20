@@ -12,6 +12,7 @@ every request, so removing the account from the allowlist cuts access at once.
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -153,20 +154,83 @@ class AllowlistedGitHubVerifier(GitHubTokenVerifier):
         return verified
 
 
+# A path on the base URL is a prefix a reverse proxy strips before forwarding, so that
+# several servers can share one host name on port 443: plain segments only.
+_PREFIX = re.compile(r"(/[A-Za-z0-9][A-Za-z0-9_-]*)+")
+# Plain DNS names only. The sign-in library rewrites anything else (upper case, a name
+# outside ASCII), and the rewritten name would never match the host a request names.
+_LABEL = r"[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+_HOST = re.compile(rf"{_LABEL}(\.{_LABEL})*")
+# The server's own addresses. As a prefix, one of them would take the same address away
+# from another server sharing the host name.
+_OWN_ROUTES = frozenset({"mcp", "authorize", "token", "register", "revoke", "consent", "auth"})
+
+
+def _public_parts(base_url: str | None) -> tuple[str, str] | None:
+    """The public host and the path prefix, or None for an address this server refuses.
+
+    The host is lower case and carries its port unless that is 443, which is how the
+    sign-in library writes it into every address it hands to a client.
+    """
+    if not base_url or "?" in base_url or "#" in base_url:
+        return None
+    try:
+        parts = urlsplit(base_url)
+        port = parts.port
+    except ValueError:  # a port that is not a number, an unclosed bracket
+        return None
+    host = parts.hostname or ""
+    if (
+        parts.scheme != "https"
+        or not _HOST.fullmatch(host)
+        or parts.username is not None
+        or parts.password is not None
+        or parts.netloc.endswith(":")
+        or (parts.path and not _PREFIX.fullmatch(parts.path))
+    ):
+        return None
+    return (host if port in (None, 443) else f"{host}:{port}"), parts.path
+
+
 def public_host(settings: Settings) -> str:
-    return urlsplit(settings.base_url or "").netloc
+    parts = _public_parts(settings.base_url)
+    return parts[0] if parts else ""
+
+
+def public_origin(settings: Settings) -> str:
+    """Scheme and host of the public address: what a browser sends as ``Origin``."""
+    return f"https://{public_host(settings)}"
+
+
+def base_url_problem(base_url: str | None) -> str | None:
+    """Why the public address is unacceptable, or None if it is fine."""
+    if not base_url:
+        return "LEVITON_MCP_BASE_URL is not set (the public https URL)"
+    parts = _public_parts(base_url)
+    if parts is None:
+        return (
+            "LEVITON_MCP_BASE_URL must look like https://host, https://host:port or "
+            "https://host/prefix"
+        )
+    segments = parts[1].lower().split("/")[1:]
+    if segments and segments[-1] == MCP_PATH.strip("/"):
+        return (
+            f"LEVITON_MCP_BASE_URL must not end in {MCP_PATH}: it is the address clients "
+            f"use without its final {MCP_PATH}"
+        )
+    if segments and segments[0] in _OWN_ROUTES:
+        return (
+            f"LEVITON_MCP_BASE_URL must not use /{segments[0]} as its prefix: that is one "
+            "of the server's own addresses"
+        )
+    return None
 
 
 def validate_http_settings(settings: Settings) -> None:
     """Refuse to serve HTTP unless everything that protects it is configured."""
     problems = []
-    parts = urlsplit(settings.base_url or "")
-    if not settings.base_url:
-        problems.append("LEVITON_MCP_BASE_URL is not set (the tunnel's public https URL)")
-    elif parts.scheme != "https" or not parts.netloc or parts.path or parts.query:
-        problems.append(
-            "LEVITON_MCP_BASE_URL must look like https://host or https://host:port, with no path"
-        )
+    if problem := base_url_problem(settings.base_url):
+        problems.append(problem)
     if not settings.github_login:
         problems.append("LEVITON_MCP_GITHUB_LOGIN is not set")
     if not settings.github_user_id:
@@ -222,7 +286,7 @@ def host_rules(settings: Settings) -> dict[str, Any]:
             f"127.0.0.1:{settings.http_port}",
             f"localhost:{settings.http_port}",
         ],
-        "allowed_origins": [settings.base_url or ""],
+        "allowed_origins": [public_origin(settings)],
     }
 
 

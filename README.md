@@ -57,8 +57,9 @@ on one circuit, on 2026-12-20. The other circuit live checks are still to do
 |---|---|
 | Run live | Every read tool, over stdio, against one real account. The commands, on 2026-12-12, against one dimmable light and one fan, through the research script with its guards: first the step 2 code, which still waited for each device's own message, then the current code, which reports cloud acceptance only ([issue #5](../../issues/5)). **The always-on connection, the recorder (`--transport record`), `history` and `occupancy`** ([issue #7](../../issues/7), [issue #8](../../issues/8)): on 2026-12-13 and 2026-12-14 the recorder ran for about 21 hours on one connection and recorded real changes, including two sent through the server's own tools; then the 90-second silence limit, a reconnect after the first backoff step, a renewed token and a clean stop each ran once (see the [live checks](#live-checks) below). The recorder's systemd unit, installed and started on 2026-12-20. |
 | First run live | **`switch_off_circuit` and `switch_on_circuit`**, the circuit states in `list_panels`, and the research script's circuit mode: live check LC1 on 2026-12-20, one run on one two-pole circuit drawing nothing, which was switched off and back on (see [Live checks](#live-checks)). |
+| First run live | **HTTP mode with real clients**, on 2026-12-20. Grok Bot signed in and called `list_panels` on a first address with a port of its own; Claude never contacted that address (see [Use it remotely](#use-it-remotely-http-mode)). After the move behind nginx, Claude and Grok Bot each signed in at the shared-name address and their requests were accepted. No tool has been called there yet, and no command has been sent over HTTP. |
 | Not yet run live | Every other circuit case: a single-pole circuit, a circuit under load, a circuit off at its handle, tripped or locked, an offline panel, the pending, failed and unknown states, an invalid token ([issue #10](../../issues/10)). The later reconnect backoff steps. A command from the brand's own app while recording. The recorder's unit restarting after a failure, or starting at boot. `set_device_kind`. |
-| Not yet | HTTP mode against real clients. Two-factor sign-in (the server stops with an error). |
+| Not yet | Two-factor sign-in (the server stops with an error). |
 
 An account with more than one home is refused: no tool takes or returns a brand ID.
 
@@ -147,7 +148,7 @@ configuration error exits with status 2, as in the other modes.
 ### Use it remotely (HTTP mode)
 
 ```
-MCP client ──https──> tunnel (Tailscale Funnel, own port) ──http──> 127.0.0.1:8766 (this server)
+MCP client ──https, port 443──> tunnel (Tailscale Funnel) ──http──> 127.0.0.1:8766 (this server)
                                                                      └─ sign-in ──> GitHub OAuth app
 ```
 
@@ -155,6 +156,19 @@ The server always listens on `127.0.0.1`; that is not configurable. It refuses t
 start in HTTP mode unless the public URL, the allowed GitHub account and the OAuth
 app secrets are all present. Its default port, 8766, differs from `subaru-mcp`'s
 8765 so both can run on one machine.
+
+**The public address must be on port 443.** Claude connects to a custom connector on
+no other port: Anthropic's help article
+[Get started with custom connectors using remote MCP](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
+says, under "Network requirements", that a URL naming another port cannot be reached
+(read 2026-12-20). A Funnel port of its own (8443) was tried first on 2026-12-20: it
+answered from the public internet, Grok Bot used it, and Claude never contacted it. It
+was turned off again (`tailscale funnel --https=8443 off`): left on, it would be a
+second public way in that bypasses nginx.
+
+A Tailscale machine has one public name, so two servers on one machine have to share
+it. See [Sharing one host name](#sharing-one-host-name) below; that is how the
+owner's machine runs (`docs/adr/0005`).
 
 **Who gets in.** One GitHub account, matched by numeric ID *and* login, checked at
 sign-in and again on every request. A signed-in client can only be sent back to an
@@ -165,7 +179,7 @@ Settings go in `~/.config/leviton-mcp/server.env`, copied from
 
 | Variable | |
 |---|---|
-| `LEVITON_MCP_BASE_URL` | The tunnel's public URL, e.g. `https://<machine>.<tailnet>.ts.net:8443`. A port is allowed; a path is not. |
+| `LEVITON_MCP_BASE_URL` | The public URL without the final `/mcp`: `https://<machine>.<tailnet>.ts.net`, or with a path prefix when a reverse proxy shares the name, `https://<machine>.<tailnet>.ts.net/leviton`. A prefix is plain segments of letters, digits, `-` and `_`. Refused at start: a URL ending in `/mcp`, a prefix that is one of the server's own addresses (`/auth`, `/token`, `/authorize`, `/register`, `/consent`, `/revoke`), a query, a fragment, credentials, and a host that is not a plain DNS name. A port is accepted, but Claude will not connect to one. |
 | `LEVITON_MCP_PORT` | Loopback port. Default `8766`. |
 | `LEVITON_MCP_GITHUB_LOGIN`, `LEVITON_MCP_GITHUB_USER_ID` | The allowed account. `gh api user --jq .id` prints the ID. |
 | `LEVITON_MCP_ALLOW_GROKBOT` | `true` also accepts Grok Bot's sign-in callbacks. |
@@ -177,15 +191,18 @@ generated on first start in `~/.local/state/leviton-mcp/oauth_signing_key`.
 
 Steps:
 
-> **Not yet run.** Steps 2 and 3 have not been carried out for this server: the
-> `systemctl` commands, the `curl` 401 check, the `tailscale funnel` command and the
-> port-8443 base URL were written for this README, and the funnel syntax in
-> particular was written from memory. Check each against the tool's own help
-> (`systemctl --help`, `tailscale funnel --help`) before relying on it.
+> **Run on 2026-12-20**, on the owner's machine, in the shared-name layout below: all
+> four steps, and the checks listed under [Sharing one host name](#sharing-one-host-name).
+> Claude signed in: the log shows it reading both discovery documents, the GitHub
+> sign-in and approval in a browser, a token issued, and its requests accepted.
+> **Not run:** the layout for a server alone on its host name
+> (`tailscale funnel --bg 8766`); that command form is the one
+> `tailscale funnel --help` documents.
 
 1. **GitHub OAuth app.** This server needs its own, separate from `subaru-mcp`'s.
-   github.com > Settings > Developer settings > OAuth Apps > New. Homepage URL:
-   the base URL. Authorization callback URL: `<base URL>/auth/callback`.
+   github.com > Settings > Developer settings > OAuth apps > New OAuth App. Homepage
+   URL: the base URL. Authorization callback URL: `<base URL>/auth/callback`, with the
+   path prefix if the base URL has one.
 2. **Service.** [`deploy/leviton-mcp.service`](deploy/leviton-mcp.service) is a
    systemd user unit. It assumes the repository is at `~/code/leviton-mcp` and that
    `op` is on the `PATH` it sets; edit both if yours differ.
@@ -197,15 +214,76 @@ Steps:
    ```
 
    Logs: `journalctl --user -u leviton-mcp -f`.
-3. **Tunnel.** A Funnel serves one port per public port, and `subaru-mcp` already
-   uses 443. Give this server another Funnel port, for example 8443, with something
-   like `tailscale funnel --bg --https=8443 8766` (not yet run: check the syntax
-   with `tailscale funnel --help`), and use
-   `https://<machine>.<tailnet>.ts.net:8443` as the base URL. A path-based address
-   on the shared port is refused by the settings check. Do this step last: it makes
-   the server reachable from the internet.
-4. **Client.** In Claude: Settings > Connectors > Add custom connector, URL
+3. **Tunnel.** Do this step last: it makes the server reachable from the internet.
+   Alone on its host name, `tailscale funnel --bg 8766` serves it on port 443 and the
+   base URL is `https://<machine>.<tailnet>.ts.net`. When another server already has
+   the name, follow [Sharing one host name](#sharing-one-host-name) instead.
+4. **Client.** In Claude: the connectors page > Add > Add custom connector, URL
    `<base URL>/mcp`. Sign in with GitHub when prompted.
+
+#### Sharing one host name
+
+```
+                                                     ┌─ /leviton/...    ──> 127.0.0.1:8766 (this server)
+MCP client ──https, 443──> tunnel ──> 127.0.0.1:8764 ┤
+                                       (nginx)       └─ everything else ──> 127.0.0.1:8765 (subaru-mcp)
+```
+
+[`deploy/mcp-proxy.nginx.conf`](deploy/mcp-proxy.nginx.conf) routes by path and
+strips the prefix, and [`deploy/mcp-proxy.service`](deploy/mcp-proxy.service) runs it
+as a systemd user unit. nginx comes from Homebrew, so nothing needs root. The other
+server stays at the root, unchanged and unaware of the proxy.
+
+```sh
+brew install nginx
+systemctl --user link ~/code/leviton-mcp/deploy/mcp-proxy.service
+systemctl --user enable --now mcp-proxy
+# in server.env: LEVITON_MCP_BASE_URL=https://<machine>.<tailnet>.ts.net/leviton
+systemctl --user restart leviton-mcp
+```
+
+Three of this server's sign-in discovery addresses are *outside* its prefix, because
+the standards put `.well-known` first: `/.well-known/oauth-protected-resource/leviton/mcp`,
+`/.well-known/oauth-authorization-server/leviton`, and the OpenID alias of the second,
+`/.well-known/openid-configuration/leviton`. The nginx file has a rule for each, and a
+test checks those rules against the addresses the server really serves. Without them
+the requests go to the other server, which cannot answer for this one; a client that
+then falls back to the root addresses would be given the other server's sign-in
+details.
+
+The nginx file also refuses any address under the prefix that ends in a slash, and the
+bare prefix. Asked for `/mcp/`, the server answers with a redirect that has lost the
+prefix, which would send the client to the other server (seen on 2026-12-20, before
+the rule was added).
+
+Check it with the public host name in the `Host` header, before pointing the tunnel
+at nginx. The first three answers must name this server, not the other one:
+
+```sh
+H=<machine>.<tailnet>.ts.net; P=http://127.0.0.1:8764
+curl -si -X POST -H "Host: $H" $P/leviton/mcp | grep -i www-authenticate
+curl -s -H "Host: $H" $P/.well-known/oauth-protected-resource/leviton/mcp
+curl -s -H "Host: $H" $P/.well-known/oauth-authorization-server/leviton
+curl -s -H "Host: $H" $P/.well-known/oauth-authorization-server    # the other server's
+curl -si -X POST -H "Host: $H" $P/leviton/mcp/ | head -1           # 404
+```
+
+Then point the tunnel at nginx. This replaces what port 443 forwarded to before:
+
+```sh
+tailscale funnel --bg --https=443 8764
+```
+
+Seen on 2026-12-20: those five answers; the other server's discovery documents
+byte-for-byte identical through nginx and directly; the same status codes both ways
+for its endpoints; and, after the tunnel was pointed at nginx, both servers answering
+`401` with their own sign-in details through Tailscale's public entry points.
+
+Every public request to both servers now depends on nginx running, and nginx reads
+its rules from this checkout: a branch without `deploy/mcp-proxy.nginx.conf` takes
+both servers off the internet at the next restart. After editing the file,
+`systemctl --user reload mcp-proxy` tests it first and keeps the old rules if it is
+broken.
 
 ## Tools
 

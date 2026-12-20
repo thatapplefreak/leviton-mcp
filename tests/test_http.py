@@ -1,9 +1,14 @@
 """HTTP mode and GitHub sign-in, exercised in-process. No socket is opened."""
 
+import base64
 import dataclasses
+import hashlib
 import logging
+import re
 import stat
 from contextlib import asynccontextmanager
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import httpx2
 import pytest
@@ -48,12 +53,12 @@ def app(brand, http_settings):
 
 
 @asynccontextmanager
-async def serving(app):
+async def serving(app, base_url=BASE_URL):
     """A client talking to the ASGI app directly. Opened inside the test's own task,
     because the app's lifespan cannot be entered and left from different tasks."""
     async with app.router.lifespan_context(app):
         transport = httpx2.ASGITransport(app=app)
-        async with httpx2.AsyncClient(transport=transport, base_url=BASE_URL) as client:
+        async with httpx2.AsyncClient(transport=transport, base_url=base_url) as client:
             yield client
 
 
@@ -107,8 +112,30 @@ async def test_a_token_github_rejects_stays_rejected(monkeypatch):
     [
         ({"base_url": None}, "LEVITON_MCP_BASE_URL is not set"),
         ({"base_url": "http://home.example.ts.net"}, "must look like https://host"),
-        ({"base_url": "https://home.example.ts.net/mcp"}, "must look like https://host"),
-        ({"base_url": "https://home.example.ts.net:8443/mcp"}, "must look like https://host"),
+        # The address clients are given is not the base URL: the server adds /mcp itself.
+        ({"base_url": "https://home.example.ts.net/mcp"}, "must not end in /mcp"),
+        ({"base_url": "https://home.example.ts.net:8443/mcp"}, "must not end in /mcp"),
+        ({"base_url": "https://home.example.ts.net/home/mcp"}, "must not end in /mcp"),
+        ({"base_url": "https://home.example.ts.net/home?x=1"}, "must look like https://host"),
+        ({"base_url": "https://home.example.ts.net/home#top"}, "must look like https://host"),
+        ({"base_url": "https://home.example.ts.net//home"}, "must look like https://host"),
+        ({"base_url": "https://home.example.ts.net/a/../b"}, "must look like https://host"),
+        ({"base_url": "https://home.example.ts.net/.well-known"}, "must look like https://host"),
+        ({"base_url": "https://owner:pw@home.example.ts.net"}, "must look like https://host"),
+        ({"base_url": "https://home.example.ts.net:abc"}, "must look like https://host"),
+        ({"base_url": "https://home.example.ts.net:99999"}, "must look like https://host"),
+        ({"base_url": "https://home.example.ts.net:/home"}, "must look like https://host"),
+        ({"base_url": "https://ho me.example.ts.net/home"}, "must look like https://host"),
+        ({"base_url": "https://h\u00f4me.example.ts.net"}, "must look like https://host"),
+        ({"base_url": "https://[::1"}, "must look like https://host"),
+        ({"base_url": "https://[::1]:8443"}, "must look like https://host"),
+        ({"base_url": "https://home.example.ts.net/MCP"}, "must not end in /mcp"),
+        ({"base_url": "https://home.example.ts.net/home/Mcp"}, "must not end in /mcp"),
+        # A prefix that is one of the server's own addresses would take that address
+        # away from another server on the same host name.
+        ({"base_url": "https://home.example.ts.net/auth"}, "must not use /auth"),
+        ({"base_url": "https://home.example.ts.net/Token/home"}, "must not use /token"),
+        ({"base_url": "https://home.example.ts.net/consent"}, "must not use /consent"),
         ({"github_login": None}, "LEVITON_MCP_GITHUB_LOGIN"),
         ({"github_user_id": None}, "LEVITON_MCP_GITHUB_USER_ID"),
     ],
@@ -354,6 +381,171 @@ def test_a_base_url_with_a_port_is_accepted(http_settings):
     settings = dataclasses.replace(http_settings, base_url="https://home.example.ts.net:8443")
     http.validate_http_settings(settings)
     assert http.host_rules(settings)["allowed_hosts"][0] == "home.example.ts.net:8443"
+
+
+# --- behind a reverse proxy that shares one host name between servers -------------------------
+
+PREFIXED_URL = f"{BASE_URL}/home"
+
+
+@pytest.fixture
+def prefixed_settings(http_settings) -> Settings:
+    return dataclasses.replace(http_settings, base_url=PREFIXED_URL)
+
+
+def test_a_base_url_with_a_path_prefix_is_accepted(prefixed_settings):
+    http.validate_http_settings(prefixed_settings)
+    rules = http.host_rules(prefixed_settings)
+    assert rules["allowed_hosts"][0] == "home.example.ts.net"
+    # A browser's Origin header never carries a path.
+    assert rules["allowed_origins"] == [BASE_URL]
+
+
+def test_a_trailing_slash_on_the_base_url_is_dropped():
+    settings = Settings.from_env({"LEVITON_MCP_BASE_URL": f"{PREFIXED_URL}/"})
+    assert settings.base_url == PREFIXED_URL
+
+
+async def test_under_a_prefix_every_advertised_address_carries_it(brand, prefixed_settings):
+    """The proxy strips the prefix before forwarding, so the app's own routes stay at the
+    root, but every address it hands to a client must be the public one."""
+    async with serving(app_for(brand, prefixed_settings)) as web:
+        reply = await web.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert reply.status_code == 401
+        # RFC 9728 puts the well-known part before the path, so this one address is
+        # outside the prefix and the proxy must route it here by itself.
+        metadata_path = "/.well-known/oauth-protected-resource/home/mcp"
+        assert f'resource_metadata="{BASE_URL}{metadata_path}"' in reply.headers["www-authenticate"]
+
+        resource = (await web.get(metadata_path)).json()
+        assert resource["resource"] == f"{PREFIXED_URL}/mcp"
+        assert resource["authorization_servers"] == [PREFIXED_URL]
+
+        server = (await web.get("/.well-known/oauth-authorization-server")).json()
+        assert server["issuer"] == PREFIXED_URL
+        assert server["authorization_endpoint"] == f"{PREFIXED_URL}/authorize"
+        assert server["token_endpoint"] == f"{PREFIXED_URL}/token"
+        assert server["registration_endpoint"] == f"{PREFIXED_URL}/register"
+
+
+PUBLIC_HOST = {"Host": "home.example.ts.net"}
+
+
+@pytest.mark.parametrize(
+    ("headers", "allowed"),
+    [
+        (PUBLIC_HOST, True),  # a client that is a server sends no Origin
+        (PUBLIC_HOST | {"Origin": BASE_URL}, True),
+        (PUBLIC_HOST | {"Origin": PREFIXED_URL}, False),  # not an origin: it has a path
+        (PUBLIC_HOST | {"Origin": "https://evil.example"}, False),
+        ({"Host": "evil.example"}, False),
+    ],
+)
+async def test_under_a_prefix_the_host_rules_still_hold(brand, prefixed_settings, headers, allowed):
+    # As the reverse proxy delivers a request: plain http on loopback, with the public
+    # name in Host. Over https the library would also admit any Origin equal to the
+    # request's own, and the list of allowed origins would never be consulted.
+    async with serving(app_for(brand, prefixed_settings), "http://127.0.0.1:8766") as web:
+        reply = await web.post(
+            "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=headers
+        )
+    if allowed:
+        assert reply.status_code == 401  # past the host rules, stopped at sign-in
+    else:
+        assert reply.status_code in (400, 403, 421), reply.status_code
+
+
+def test_the_public_host_is_compared_the_way_the_sign_in_library_writes_it(http_settings):
+    """The library lower-cases the host and drops port 443 in every address it hands out."""
+    settings = dataclasses.replace(http_settings, base_url="https://HOME.Example.ts.net:443/home")
+    http.validate_http_settings(settings)
+    rules = http.host_rules(settings)
+    assert rules["allowed_hosts"][0] == "home.example.ts.net"
+    assert rules["allowed_origins"] == [BASE_URL]
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        BASE_URL,
+        f"{BASE_URL}:8443",
+        PREFIXED_URL,
+        f"{BASE_URL}/a/b-c_d",
+        "https://HOME.Example.ts.net:443/home",
+        "https://192.0.2.7",
+    ],
+)
+def test_a_base_url_this_server_accepts_is_one_the_sign_in_library_accepts(http_settings, base_url):
+    """Otherwise the server would die with a traceback instead of a clean refusal."""
+    settings = dataclasses.replace(http_settings, base_url=base_url)
+    http.validate_http_settings(settings)
+    http.build_auth(settings, OAuthSecrets("Ov23liFAKE", FAKE_CLIENT_SECRET), "k" * 64)
+
+
+async def test_under_a_prefix_sign_in_keeps_the_prefix_all_the_way_to_github(
+    brand, prefixed_settings
+):
+    """The browser's steps: each redirect stays under the prefix, and GitHub is told to
+    come back to the callback under it."""
+    callback = "https://claude.ai/api/mcp/auth_callback"
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(b"v" * 64).digest()).rstrip(b"=")
+    async with serving(app_for(brand, prefixed_settings)) as web:
+        client = (await web.post("/register", json=registration(callback))).json()
+        started = await web.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": client["client_id"],
+                "redirect_uri": callback,
+                "code_challenge": challenge.decode(),
+                "code_challenge_method": "S256",
+                "state": "made-up-state",
+            },
+        )
+        assert started.status_code == 302
+        assert started.headers["location"].startswith(f"{PREFIXED_URL}/consent?")
+
+        # The proxy strips the prefix, so the app is asked for /consent.
+        query = parse_qs(urlsplit(started.headers["location"]).query)
+        page = await web.get("/consent", params=query)
+        assert page.status_code == 200
+        fields = dict(re.findall(r'name="(txn_id|csrf_token)" value="([^"]*)"', page.text))
+        approved = await web.post("/consent", data=fields | {"action": "approve"})
+        assert approved.status_code == 302
+        github = urlsplit(approved.headers["location"])
+        assert github.netloc == "github.com"
+        assert parse_qs(github.query)["redirect_uri"] == [f"{PREFIXED_URL}/auth/callback"]
+
+
+PROXY_FILE = Path(__file__).parent.parent / "deploy" / "mcp-proxy.nginx.conf"
+
+
+async def test_the_proxy_file_names_the_addresses_this_server_really_serves(brand, http_settings):
+    """Three addresses fall outside the prefix, and the proxy file routes each by name.
+    If a library upgrade moved one, nothing else would notice until sign-in failed."""
+    shared = f"{BASE_URL}/leviton"
+    settings = dataclasses.replace(http_settings, base_url=shared)
+    text = PROXY_FILE.read_text(encoding="utf-8")
+    assert re.search(r"location /leviton/ \{\s*proxy_pass http://127\.0\.0\.1:8766/;", text)
+    by_name = dict(
+        re.findall(r"location = (\S+) \{\s*proxy_pass http://127\.0\.0\.1:8766(\S*);", text)
+    )
+    assert set(by_name) == {
+        "/.well-known/oauth-protected-resource/leviton/mcp",
+        "/.well-known/oauth-authorization-server/leviton",
+        "/.well-known/openid-configuration/leviton",
+    }
+    async with serving(app_for(brand, settings)) as web:
+        challenge = (await web.post("/mcp", json={})).headers["www-authenticate"]
+        announced = re.search(r'resource_metadata="([^"]+)"', challenge).group(1)
+        assert urlsplit(announced).path in by_name
+        for public, forwarded in by_name.items():
+            # No path on proxy_pass means the address is forwarded unchanged.
+            reply = await web.get(forwarded or public)
+            assert reply.status_code == 200, public
+        # RFC 8414: the well-known part goes in front of the issuer's own path.
+        document = by_name["/.well-known/oauth-authorization-server/leviton"]
+        assert (await web.get(document)).json()["issuer"] == shared
 
 
 def test_the_sign_in_callback_is_the_base_url_plus_auth_callback(brand, http_settings):
