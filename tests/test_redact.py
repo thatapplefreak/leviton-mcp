@@ -2,6 +2,8 @@ import json
 import logging
 import time
 
+import pytest
+
 from leviton_mcp import redact as redact_module
 from leviton_mcp.redact import install_log_scrubbing, redact, register_secret, scrub
 
@@ -218,3 +220,42 @@ def test_an_ordinary_record_is_not_cut(caplog):
     with caplog.at_level(logging.INFO, logger="leviton_mcp.test"):
         logger.info(line)
     assert caplog.records[-1].getMessage() == line
+
+
+def test_two_long_arguments_are_cut_short_without_losing_the_arguments(caplog):
+    # uvicorn's access formatter unpacks record.args and raises if they are gone.
+    from uvicorn.logging import AccessFormatter
+
+    install_log_scrubbing()
+    logger = logging.getLogger("uvicorn.access.test")
+    with caplog.at_level(logging.INFO, logger="uvicorn.access.test"):
+        logger.info('%s - "%s %s HTTP/%s" %d', "1" * 3_000, "GET", "/" + "9" * 3_000, "1.1", 404)
+    record = caplog.records[-1]
+    assert isinstance(record.args, tuple) and len(record.args) == 5 and record.args[4] == 404
+    formatted = AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s').format(
+        record
+    )
+    assert len(formatted) < 5_000 and "404" in formatted
+
+
+def test_a_long_traceback_keeps_its_last_line(caplog):
+    install_log_scrubbing()
+    logger = logging.getLogger("leviton_mcp.test")
+    with caplog.at_level(logging.INFO, logger="leviton_mcp.test"):
+        try:
+            raise RuntimeError("x" * 60_000 + " the end of the message")
+        except RuntimeError:
+            logger.exception("call failed")
+    text = caplog.records[-1].exc_text
+    assert len(text) < 25_000
+    assert text.startswith("Traceback") and text.endswith("the end of the message")
+    assert "characters not logged" in text
+
+
+@pytest.mark.parametrize("scheme", ["Bearer", "Basic", "Digest", "token"])
+def test_a_credential_in_the_argument_after_its_scheme_is_scrubbed(caplog, scheme):
+    install_log_scrubbing()
+    logger = logging.getLogger("leviton_mcp.test")
+    with caplog.at_level(logging.INFO, logger="leviton_mcp.test"):
+        logger.info("%s %s", f"Authorization: {scheme}", "c2VjcmV0LXZhbHVl")
+    assert "c2VjcmV0LXZhbHVl" not in caplog.records[-1].getMessage()

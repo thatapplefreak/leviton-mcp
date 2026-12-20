@@ -114,23 +114,50 @@ def _clip(value: object, limit: int = _MAX_LOGGED_VALUE) -> object:
     return value
 
 
-def _clip_record(record: logging.LogRecord) -> None:
-    """Cut a very long record short. Runs after scrubbing: cutting first could split a
-    token so that what is left of it no longer looks like one."""
-    # Each argument first, so a formatter that reads record.args still finds them all.
-    if isinstance(record.args, tuple):
-        record.args = tuple(_clip(a) for a in record.args)
-    elif isinstance(record.args, dict):
-        record.args = {k: _clip(v) for k, v in record.args.items()}
+def _clip_values(args: object, limit: int) -> object:
+    if isinstance(args, tuple):
+        return tuple(_clip(a, limit) for a in args)
+    if isinstance(args, dict):
+        return {k: _clip(v, limit) for k, v in args.items()}
+    return args
+
+
+def _rendered(record: logging.LogRecord) -> str:
     try:
-        message = record.getMessage()
+        return record.getMessage()
     except Exception:  # a malformed log call must not break logging
         message = str(record.msg)
         record.msg, record.args = message, None
-    if len(message) > 2 * _MAX_LOGGED_VALUE:
+        return message
+
+
+def _clip_record(record: logging.LogRecord) -> None:
+    """Cut a very long record short. Runs after scrubbing: cutting first could split a
+    token so that what is left of it no longer looks like one."""
+    # Each argument first, so a formatter that reads record.args still finds them all
+    # (uvicorn's access formatter raises without them).
+    original = record.args
+    record.args = _clip_values(original, _MAX_LOGGED_VALUE)
+    message = _rendered(record)
+    if len(message) > 2 * _MAX_LOGGED_VALUE and record.args:
+        # Several long arguments: share the room between them before giving them up.
+        values = original.values() if isinstance(original, dict) else original
+        strings = sum(isinstance(v, str) for v in values) if values else 0
+        record.args = _clip_values(original, _MAX_LOGGED_VALUE // max(1, strings))
+        message = _rendered(record)
+    if len(message) > 2 * _MAX_LOGGED_VALUE:  # a long template, or a long non-string value
         record.msg, record.args = _clip(message), None
-    if record.exc_text:  # a traceback is long by nature: it gets ten times the room
-        record.exc_text = _clip(record.exc_text, 10 * _MAX_LOGGED_VALUE)
+    if record.exc_text:
+        record.exc_text = _clip_traceback(record.exc_text)
+
+
+def _clip_traceback(text: str) -> str:
+    """A traceback is long by nature, so it gets ten times the room, and it keeps both
+    ends: its last line is the exception itself."""
+    half = 5 * _MAX_LOGGED_VALUE
+    if len(text) <= 2 * half:
+        return text
+    return f"{text[:half]}\n... [{len(text) - 2 * half} characters not logged] ...\n{text[-half:]}"
 
 
 def _scrub_record(record: logging.LogRecord) -> None:
@@ -158,7 +185,7 @@ def _scrub_secrets(record: logging.LogRecord) -> None:
                 scrubbed = {k: _scrub_argument(v) for k, v in record.args.items()}
             if scrubbed is not None:
                 rendered = str(record.msg) % scrubbed
-                if redact(rendered) != rendered:
+                if rendered != clean:
                     scrubbed = None
         except Exception:
             scrubbed = None

@@ -172,18 +172,21 @@ it. See [Sharing one host name](#sharing-one-host-name) below
 every request. A signed-in client can only be sent back to an address on a fixed list
 (Claude's callback URLs and loopback ports by default).
 
-**Only approve a sign-in you started.** Anyone who knows the address can start a
-sign-in, because MCP clients register themselves, and the callback addresses on the
-list are shared by every user of that client. If someone sends you a link to this
-server's consent page and you approve it, their client may get every tool. The page
-is on your own host and names a client you know, so it looks genuine. Approve one only
-when you opened it yourself, from your own client, moments before. Nothing in the
-server enforces this.
+**Only approve a sign-in you started.** Anyone on the internet can start a sign-in:
+the host name is public, MCP clients register themselves, and the callback addresses
+on the list are shared by every user of that client. If someone sends you a link to
+this server's consent page and you approve it, their client may get every tool for up
+to a year, and nothing lists the clients that are signed in. The page is on your own
+host, shows the client's real callback address, and shows whatever client name the
+sender chose, so it looks genuine. Approve one only when you opened it yourself, from
+your own client, moments before. Nothing in the server enforces this. If you approved
+one you are unsure of, sign every client out.
 
 **Signing every client out.** A token this server issues lasts a year and cannot be
 revoked one at a time. To end them all: stop the service, delete
 `~/.local/state/leviton-mcp/oauth_signing_key` and the `oauth` directory beside it,
-and start it again. Every client then has to sign in again.
+and start it again. Every client then has to register and sign in again; you may have
+to remove the connector and add it again.
 
 Settings go in `~/.config/leviton-mcp/server.env`, copied from
 [`deploy/server.env.example`](deploy/server.env.example). No secrets belong there.
