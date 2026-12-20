@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 
 from leviton_mcp import redact as redact_module
 from leviton_mcp.redact import install_log_scrubbing, redact, register_secret, scrub
@@ -109,3 +110,63 @@ def test_scrub_masks_registered_secrets_and_drops_identifier_keys_at_any_depth()
         "token": "t",
     }
     assert scrub(value) == {"note": ["x *** y"], "nested": [{"name": "Den Fan"}]}
+
+
+def test_the_consent_transaction_id_in_a_url_is_scrubbed():
+    out = redact('"GET /consent?txn_id=Zm9vYmFyMTIzNDU2 HTTP/1.1" 200')
+    assert "Zm9vYmFyMTIzNDU2" not in out and "200" in out
+    assert "idtok123456" not in redact("GET /cb?id_token=idtok123456&keep=1")
+
+
+def test_oauth_values_as_key_and_value_are_scrubbed():
+    body = json.dumps(
+        {
+            "access_token": "acc-111111",
+            "refresh_token": "ref-222222",
+            "id_token": "idt-333333",
+            "client_secret": "sec-444444",
+            "code_verifier": "ver-555555",
+            "api_key": "key-666666",
+            "token_type": "bearer",
+            "expires_in": 3600,
+        }
+    )
+    out = redact(body)
+    for value in ("acc-111111", "ref-222222", "idt-333333", "sec-444444", "ver-555555"):
+        assert value not in out
+    assert "key-666666" not in out
+    assert "3600" in out
+    form = redact("client_secret=sec-444444 code_verifier=ver-555555 refresh_token=ref-222222")
+    assert "sec-444444" not in form and "ver-555555" not in form and "ref-222222" not in form
+
+
+def test_the_whole_authorization_value_is_scrubbed_whatever_its_scheme():
+    out = redact("Authorization: Basic Y2xpZW50OnNlY3JldA== Host: example.org")
+    assert "Y2xpZW50OnNlY3JldA" not in out
+    assert "Host: example.org" in out
+    assert "Y2xpZW50OnNlY3JldA" not in redact("'authorization': 'Basic Y2xpZW50OnNlY3JldA=='")
+    assert "abc.def-123" not in redact("authorization=token abc.def-123")
+
+
+def test_a_bare_signed_token_is_scrubbed():
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJlLXBhcnQ"
+    out = redact(f"issued {jwt} to the client")
+    assert jwt not in out and "eyJ" not in out
+    assert out.startswith("issued ") and out.endswith(" to the client")
+
+
+def test_words_that_only_look_like_sensitive_keys_are_untouched():
+    for text in (
+        "token ttl=5184000 created=2026-01-01",
+        "status code: 404, error code=AUTHORIZATION_REQUIRED",
+        "basic checks passed",
+        "eyJ is how such a token starts",
+    ):
+        assert redact(text) == text
+
+
+def test_a_long_run_of_joined_words_does_not_slow_the_scrubber():
+    text = "a-" * 200_000
+    started = time.monotonic()
+    assert redact(text) == text
+    assert time.monotonic() - started < 5

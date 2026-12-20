@@ -7,7 +7,14 @@ import re
 import traceback
 from typing import Any
 
-_SENSITIVE_KEYS = "password|passwd|token|access_token|secret|cookie|set-cookie|authorization|email"
+# Any key ending in "token" or "secret" counts (access_token, refresh_token, id_token,
+# client_secret), plus the names below. The prefix is bounded so that a long run of
+# joined words in client-supplied text cannot make the search slow.
+_SENSITIVE_KEYS = (
+    r"password|passwd|(?:[a-z0-9]{1,32}[_-]){0,4}(?:token|secret)|"
+    r"(?:api|private|signing)[_-]?key|"
+    r"code_verifier|txn_id|cookie|set-cookie|authorization|email"
+)
 # key=value, key: value, 'key': 'value', "key": "value"
 _KV_RE = re.compile(
     rf"""(?ix)
@@ -16,12 +23,24 @@ _KV_RE = re.compile(
     (?P<value>"[^"]*"|'[^']*'|[^\s,;&}}\])]+)
     """
 )
+# The whole value of an Authorization header, with its scheme: "Basic <base64>" is a
+# client secret, and the key=value rule alone would stop at the scheme word.
+_AUTHORIZATION_RE = re.compile(
+    r"""(?ix)
+    (\bauthorization["']?\s*[=:]\s*["']?)
+    (?:(?:basic|bearer|digest|token)\s+)?
+    [^\s"',;]+
+    """
+)
 _BEARER_RE = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+")
+# A signed token on its own, with no key in front of it: three base64url parts, the
+# first a JSON object.
+_SIGNED_TOKEN_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")
 # Values that travel in URLs and so end up in access logs: OAuth values, and the
 # brand token that the energy requests carry as ``access_token``.
 _QUERY_RE = re.compile(
-    r"(?i)([?&](?:code|state|access_token|refresh_token|client_secret|code_verifier|"
-    r"code_challenge|txn|token)=)[^&\s\"']+"
+    r"(?i)([?&](?:code|state|access_token|refresh_token|id_token|client_secret|code_verifier|"
+    r"code_challenge|txn|txn_id|token)=)[^&\s\"']+"
 )
 
 # Exact secret values learned at runtime (email, password, token). Short values are
@@ -43,8 +62,11 @@ def redact(text: str) -> str:
     out = text
     for secret in sorted(_known_secrets, key=len, reverse=True):
         out = out.replace(secret, "***")
-    # Bearer first: "Authorization: Bearer <token>" would otherwise lose only "Bearer".
+    # Authorization and Bearer first: "Authorization: Bearer <token>" would otherwise
+    # lose only "Bearer".
+    out = _AUTHORIZATION_RE.sub(r"\1***", out)
     out = _BEARER_RE.sub(r"\1 ***", out)
+    out = _SIGNED_TOKEN_RE.sub("***", out)
     out = _QUERY_RE.sub(r"\1***", out)
     out = _KV_RE.sub(lambda m: f"{m.group('key')}=***", out)
     return out
