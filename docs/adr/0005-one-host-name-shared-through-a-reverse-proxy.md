@@ -17,8 +17,12 @@ The server used to refuse a base URL with a path. It now accepts a plain path pr
 
 ## Consequences
 
-Every public request to either server now passes through nginx: if it stops, both are unreachable from outside. nginx reads its rules from this repository's checkout, so a branch without the file takes both servers off the internet at the next restart. `subaru-mcp` is neither changed nor aware of the proxy, and is served at the root exactly as before.
+Every public request to either server now passes through nginx: if it stops, both are unreachable from outside. `subaru-mcp` is neither changed nor aware of the proxy, and is served at the root exactly as before.
 
 Three sign-in discovery addresses fall outside the prefix, because RFC 9728 and RFC 8414 put `.well-known` before the path (the third is the OpenID alias of the second). The proxy needs a rule for each, or those requests go to `subaru-mcp`, which cannot answer for this server. A client that ignores the path when it looks for sign-in details would be given `subaru-mcp`'s details and cannot use this server. The proxy also has to refuse an address under the prefix that ends in a slash: the server answers one with a redirect that has lost the prefix.
 
 The GitHub OAuth app's callback URL carries the prefix. A prefix that is one of the server's own addresses, such as `/auth` or `/token`, is refused, because it would take that address away from the server at the root.
+
+## Where the proxy's files live (2026-12-20)
+
+At first nginx read its rules from this repository's checkout (`deploy/`), so a branch without the file would have taken both servers off the internet at the next restart. The owner moved the proxy's files out of this repository into a folder of their own on the same day. This repository now holds only what the proxy must do for this server (README, "Sharing one host name") and a test that pins the three discovery addresses against the server itself. The proxy's rules are still plain files under version control, unlike rules kept in the Funnel's state.

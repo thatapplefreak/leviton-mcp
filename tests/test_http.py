@@ -531,34 +531,40 @@ async def test_under_a_prefix_sign_in_keeps_the_prefix_all_the_way_to_github(
         assert parse_qs(github.query)["redirect_uri"] == [f"{PREFIXED_URL}/auth/callback"]
 
 
-PROXY_FILE = Path(__file__).parent.parent / "deploy" / "mcp-proxy.nginx.conf"
-
-
-async def test_the_proxy_file_names_the_addresses_this_server_really_serves(brand, http_settings):
-    """Three addresses fall outside the prefix, and the proxy file routes each by name.
-    If a library upgrade moved one, nothing else would notice until sign-in failed."""
+async def test_the_addresses_a_reverse_proxy_must_route_are_the_ones_served(brand, http_settings):
+    """Three addresses fall outside the prefix, and the README tells a reverse proxy to
+    route each by name. If a library upgrade moved one, nothing else would notice until
+    sign-in failed."""
     shared = f"{BASE_URL}/leviton"
     settings = dataclasses.replace(http_settings, base_url=shared)
-    text = PROXY_FILE.read_text(encoding="utf-8")
-    assert re.search(r"location /leviton/ \{\s*proxy_pass http://127\.0\.0\.1:8766/;", text)
-    by_name = dict(
-        re.findall(r"location = (\S+) \{\s*proxy_pass http://127\.0\.0\.1:8766(\S*);", text)
-    )
-    assert set(by_name) == {
-        "/.well-known/oauth-protected-resource/leviton/mcp",
-        "/.well-known/oauth-authorization-server/leviton",
-        "/.well-known/openid-configuration/leviton",
+    # Public address -> the address the proxy forwards it to, as the README gives them.
+    routed = {
+        "/.well-known/oauth-protected-resource/leviton/mcp": (
+            "/.well-known/oauth-protected-resource/leviton/mcp"
+        ),
+        "/.well-known/oauth-authorization-server/leviton": (
+            "/.well-known/oauth-authorization-server"
+        ),
+        "/.well-known/openid-configuration/leviton": "/.well-known/oauth-authorization-server",
     }
+    readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+    # The trailing slash on proxy_pass is what strips the prefix.
+    assert re.search(
+        r"location /leviton/ \{[^\n]*\n    proxy_pass http://127\.0\.0\.1:8766/;", readme
+    )
+    for public, forwarded in routed.items():
+        assert f"location = {public} {{" in readme, public
+        suffix = "" if forwarded == public else forwarded
+        assert f"location = {public} {{\n    proxy_pass http://127.0.0.1:8766{suffix};" in readme
     async with serving(app_for(brand, settings)) as web:
         challenge = (await web.post("/mcp", json={})).headers["www-authenticate"]
         announced = re.search(r'resource_metadata="([^"]+)"', challenge).group(1)
-        assert urlsplit(announced).path in by_name
-        for public, forwarded in by_name.items():
-            # No path on proxy_pass means the address is forwarded unchanged.
-            reply = await web.get(forwarded or public)
+        assert urlsplit(announced).path in routed
+        for public, forwarded in routed.items():
+            reply = await web.get(forwarded)
             assert reply.status_code == 200, public
         # RFC 8414: the well-known part goes in front of the issuer's own path.
-        document = by_name["/.well-known/oauth-authorization-server/leviton"]
+        document = routed["/.well-known/oauth-authorization-server/leviton"]
         assert (await web.get(document)).json()["issuer"] == shared
 
 

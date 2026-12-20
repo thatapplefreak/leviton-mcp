@@ -103,9 +103,17 @@ subscribed about a second later, and a monitoring window started. There was one
 recorder process and no warning.
 
 **HTTP mode with real clients, 2026-12-20.** The set-up steps in the README were run
-in the shared-name layout (nginx in front of two servers on one host name), with the
-checks listed in the README under "Sharing one host name".
+in the shared-name layout (nginx in front of two servers on one host name; its rules
+were then in this repository's `deploy/`, and the README now gives the same rules as an
+example), with the checks listed in the README under "Sharing one host name".
 
+- Seen through nginx: the five answers of those checks; the other server's discovery
+  documents byte-for-byte identical through nginx and directly; the same status codes
+  both ways for its endpoints. After the tunnel was pointed at nginx, both servers
+  answered `401` with their own sign-in details through Tailscale's public entry
+  points.
+- Before the slash rule was added, the server answered `/leviton/mcp/` with a redirect
+  that had lost the prefix.
 - A tunnel port of its own (8443) was tried first: it answered from the public
   internet, Grok Bot signed in there and called `list_panels`, and Claude never
   contacted it. It was turned off again (`tailscale funnel --https=8443 off`).

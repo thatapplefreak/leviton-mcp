@@ -233,38 +233,77 @@ Steps:
 ```
                                                      ┌─ /leviton/...    ──> 127.0.0.1:8766 (this server)
 MCP client ──https, 443──> tunnel ──> 127.0.0.1:8764 ┤
-                                       (nginx)       └─ everything else ──> 127.0.0.1:8765 (subaru-mcp)
+                                    (reverse proxy)  └─ everything else ──> 127.0.0.1:8765 (another server)
 ```
 
-[`deploy/mcp-proxy.nginx.conf`](deploy/mcp-proxy.nginx.conf) routes by path and
-strips the prefix, and [`deploy/mcp-proxy.service`](deploy/mcp-proxy.service) runs it
-as a systemd user unit. nginx comes from Homebrew, so nothing needs root. The other
-server stays at the root, unchanged and unaware of the proxy.
+When another server already has the machine's public name, put a reverse proxy on
+loopback in front of both, serve this one under a path prefix, and tell it so:
+`LEVITON_MCP_BASE_URL=https://<machine>.<tailnet>.ts.net/leviton`. The address clients
+use is then `https://<machine>.<tailnet>.ts.net/leviton/mcp`, and the GitHub OAuth
+app's callback URL carries the prefix too. This has been run with nginx (from
+Homebrew, as a systemd user unit, so nothing needs root).
 
-```sh
-brew install nginx
-systemctl --user link ~/code/leviton-mcp/deploy/mcp-proxy.service
-systemctl --user enable --now mcp-proxy
-# in server.env: LEVITON_MCP_BASE_URL=https://<machine>.<tailnet>.ts.net/leviton
-systemctl --user restart leviton-mcp
+The proxy's own files are not in this repository. Keep them in a folder of their own,
+outside any checkout a service runs from: every public request to both servers passes
+through the proxy, so a branch switch must not be able to change or remove its rules.
+
+What the proxy has to do for this server:
+
+- **Strip the prefix** before forwarding, and pass the public `Host` header through
+  unchanged: the server checks the host name it was addressed by.
+- **Route three sign-in discovery addresses that are *outside* the prefix**, because
+  the standards (RFC 9728, RFC 8414) put `.well-known` first:
+  `/.well-known/oauth-protected-resource/leviton/mcp`, which the server serves at that
+  same path, and `/.well-known/oauth-authorization-server/leviton` with its OpenID
+  alias `/.well-known/openid-configuration/leviton`, which the server serves as
+  `/.well-known/oauth-authorization-server`. Without these rules the requests go to
+  the other server, which cannot answer for this one. A test pins the three addresses
+  against the server itself.
+- **Refuse any address under the prefix that ends in a slash, and the bare prefix.**
+  Asked for `/mcp/`, the server answers with a redirect that has lost the prefix; a
+  client that follows it sends its next request, token included, to the other server.
+- **Pass streams through unbuffered**, with long read and send timeouts: MCP answers
+  can be long streams.
+
+In nginx, inside `http { server { listen 127.0.0.1:8764; ... } }`:
+
+```nginx
+proxy_set_header Host $http_host;
+proxy_http_version 1.1;
+proxy_buffering off;
+proxy_request_buffering off;
+proxy_read_timeout 1h;
+proxy_send_timeout 1h;
+
+location /leviton/ {                 # the trailing slash on proxy_pass strips the prefix
+    proxy_pass http://127.0.0.1:8766/;
+}
+location ~ ^/leviton/.+/$ { return 404; }
+location = /leviton       { return 404; }
+
+location = /.well-known/oauth-protected-resource/leviton/mcp {
+    proxy_pass http://127.0.0.1:8766;
+}
+location = /.well-known/oauth-authorization-server/leviton {
+    proxy_pass http://127.0.0.1:8766/.well-known/oauth-authorization-server;
+}
+location = /.well-known/openid-configuration/leviton {
+    proxy_pass http://127.0.0.1:8766/.well-known/oauth-authorization-server;
+}
+
+location / {                         # the other server, as it was served before
+    proxy_pass http://127.0.0.1:8765;
+}
 ```
 
-Three of this server's sign-in discovery addresses are *outside* its prefix, because
-the standards put `.well-known` first: `/.well-known/oauth-protected-resource/leviton/mcp`,
-`/.well-known/oauth-authorization-server/leviton`, and the OpenID alias of the second,
-`/.well-known/openid-configuration/leviton`. The nginx file has a rule for each, and a
-test checks those rules against the addresses the server really serves. Without them
-the requests go to the other server, which cannot answer for this one; a client that
-then falls back to the root addresses would be given the other server's sign-in
-details.
-
-The nginx file also refuses any address under the prefix that ends in a slash, and the
-bare prefix. Asked for `/mcp/`, the server answers with a redirect that has lost the
-prefix, which would send the client to the other server (seen on 2026-12-20, before
-the rule was added).
+This is not a whole file. nginx also needs an `events {}` block. The file that ran
+here also set `access_log off` (nginx's default access log records sign-in callback
+URLs, which carry one-time codes, and this server's log scrubbing does not cover it),
+`client_max_body_size 4m` (the default is 1m), and, to run without root, `pid`,
+`error_log stderr` and the `*_temp_path` directives inside a directory given with `-p`.
 
 Check it with the public host name in the `Host` header, before pointing the tunnel
-at nginx. The first three answers must name this server, not the other one:
+at the proxy. The first three answers must name this server, not the other one:
 
 ```sh
 H=<machine>.<tailnet>.ts.net; P=http://127.0.0.1:8764
@@ -275,22 +314,11 @@ curl -s -H "Host: $H" $P/.well-known/oauth-authorization-server    # the other s
 curl -si -X POST -H "Host: $H" $P/leviton/mcp/ | head -1           # 404
 ```
 
-Then point the tunnel at nginx. This replaces what port 443 forwarded to before:
+Then point the tunnel at the proxy. This replaces what port 443 forwarded to before:
 
 ```sh
 tailscale funnel --bg --https=443 8764
 ```
-
-Seen on 2026-12-20: those five answers; the other server's discovery documents
-byte-for-byte identical through nginx and directly; the same status codes both ways
-for its endpoints; and, after the tunnel was pointed at nginx, both servers answering
-`401` with their own sign-in details through Tailscale's public entry points.
-
-Every public request to both servers now depends on nginx running, and nginx reads
-its rules from this checkout: a branch without `deploy/mcp-proxy.nginx.conf` takes
-both servers off the internet at the next restart. After editing the file,
-`systemctl --user reload mcp-proxy` tests it first and keeps the old rules if it is
-broken.
 
 ## Tools
 
