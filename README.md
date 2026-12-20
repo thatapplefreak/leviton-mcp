@@ -5,7 +5,8 @@ the lights, fans and appliances of one home, switch its metered circuits off and
 and answer questions about it, through the My Leviton cloud: which devices there are
 and in which room, what is on, how much electricity the home, a panel or a circuit
 has used and what it cost, and how much the home is drawing now. Built on
-[FastMCP](https://gofastmcp.com), like its sibling `subaru-mcp`.
+[FastMCP](https://gofastmcp.com), like its sibling
+[`subaru-mcp`](https://github.com/thatapplefreak/subaru-mcp).
 
 - **Commands for lights, fans and appliances.** Turn on and off, set a light's
   brightness, set a fan's speed.
@@ -48,8 +49,8 @@ Built for and run against one home. What that home has is what has been seen wor
 
 | | |
 |---|---|
-| Decora Smart Wi-Fi switches, dimmers and fan controllers (2nd generation) | Seen: `D215S` (switch), `D26HD` (dimmer), `D23LP` (plug-in dimmer), `D2MSD` (motion-sensing dimmer, which reports occupancy) and `D24SF` (four-speed fan controller). Other models that appear in My Leviton as the same kind of device should work for reads; commands were sent to one dimmer and one fan controller only. |
-| Smart panel hub, 2nd generation (`LWHEM`) | Panels, their circuits, usage, cost and current draw. Only circuits on smart breakers, and the hub's own current transformers, are metered. Circuit switching needs a smart breaker the panel offers for remote switching. |
+| Decora Smart Wi-Fi switches, dimmers and fan controllers (2nd generation) | Seen: `D215S` (switch), `D26HD` (dimmer), `D23LP` (plug-in dimmer), `D2MSD` (motion-sensing dimmer, which reports occupancy) and `D24SF` (four-speed fan controller). Other models are untested. A fan controller is recognised by its model (`D24SF`) only: another one would be listed as a dimmable light, and `set_speed` would not apply to it. Commands were sent to one dimmer and one fan controller only. |
+| Smart panel hub, 2nd generation (`LWHEM`), in a Leviton Load Center with smart circuit breakers | Panels, their circuits, usage, cost and current draw. Only circuits on smart breakers have figures of their own. The whole-home draw comes from the hub's current transformer that measures the supply; one set to a sub-panel is not shown. Circuit switching needs a smart breaker the panel offers for remote switching. |
 | Not covered | The 1st-generation panel hub (`LDATA`): the server never reads it, so its panels do not appear. EV chargers, the no-neutral bridge and its devices, scenes, schedules, and device setup or renaming. |
 
 ## Status
@@ -59,8 +60,8 @@ All of it is built; not all of it has run against the real service.
 
 | | |
 |---|---|
-| Run live | Every read tool. The device commands, on one dimmable light and one fan controller. The always-on connection, `history` and `occupancy`: about 21 hours on one connection, then a reconnect, a renewed token and a clean stop. `switch_off_circuit` and `switch_on_circuit`, once each, on one two-pole circuit drawing nothing. HTTP mode behind a shared host name, with sign-in from Claude and from Grok Bot. |
-| Made-up data only so far | Every other circuit case: a single-pole circuit, a circuit under load, a circuit off at its handle, tripped or locked, an offline panel, and the pending, failed and unknown states ([issue #10](../../issues/10)). The later reconnect backoff steps. A command from the brand's own app while recording. `set_device_kind`. A command sent over HTTP. |
+| Run live | Every read tool, over stdio. The device commands, on one dimmable light and one fan controller. The always-on connection, `history` and `occupancy`: about 21 hours on one connection, then a reconnect, a renewed token and a clean stop. `switch_off_circuit` and `switch_on_circuit`, once each, on one two-pole circuit drawing nothing. HTTP mode: sign-in from Claude and from Grok Bot behind a shared host name, and one read tool called by Grok Bot at an earlier address. |
+| Not yet run live | Every other circuit case: a single-pole circuit, a circuit under load, a circuit off at its handle, tripped or locked, an offline panel, and the pending, failed and unknown states ([issue #10](../../issues/10)). The later reconnect backoff steps. A command from the brand's own app while recording. `set_device_kind`. Any command over HTTP (no unit test calls a tool over HTTP either). |
 | Not built | Two-factor sign-in (the server stops with an error). |
 | Untested | Any other home, model, firmware or country. |
 
@@ -192,7 +193,7 @@ Steps:
 > server alone on its host name (`tailscale funnel --bg 8766`) has not been run; that
 > command form is the one `tailscale funnel --help` documents.
 
-1. **GitHub OAuth app.** This server needs its own, separate from `subaru-mcp`'s.
+1. **GitHub OAuth app.** This server needs one of its own.
    github.com > Settings > Developer settings > OAuth apps > New OAuth App. Homepage
    URL: the base URL. Authorization callback URL: `<base URL>/auth/callback`, with the
    path prefix if the base URL has one.
@@ -375,8 +376,9 @@ and no cooldown, and a restart clears it.
 > **Run live on one circuit only.** The two requests below were confirmed by hand on
 > one two-pole circuit drawing nothing, with a person watching the panel
 > (`research/API.md`, "Circuit switching"), and the server's own circuit tools then
-> switched that same circuit off and on once. Every other kind of circuit and every
-> other outcome have run against made-up data and a fake panel only: see
+> switched that same circuit off and on once. Every other kind of circuit, and every
+> outcome but `reported` and an already-off `not_sent`, have run against made-up data
+> and a fake panel only: see
 > [`docs/live-checks.md`](docs/live-checks.md), checks LC1 to LC14.
 
 `switch_off_circuit` and `switch_on_circuit` act on exactly one metered circuit, named

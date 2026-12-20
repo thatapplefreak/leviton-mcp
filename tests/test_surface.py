@@ -239,7 +239,7 @@ async def test_the_circuit_descriptions_say_what_clients_must_know(client):
         "the owner when it may apply.",
         "The server waits up to about 25 seconds for the panel to report, and the outcome says "
         "whether the panel reported the circuit off or only the cloud accepted the request.",
-        "has not yet been run against the real service",
+        "has been run against the real service once, on one circuit",
     ):
         assert phrase in off, phrase
     for phrase in (
@@ -249,7 +249,7 @@ async def test_the_circuit_descriptions_say_what_clients_must_know(client):
         "to be switched on or reset at the panel",
         "The server waits up to about 25 seconds for the panel to report, and the outcome says "
         "whether the panel reported the circuit on or only the cloud accepted the request.",
-        "has not yet been run against the real service",
+        "has been run against the real service once, on one circuit",
     ):
         assert phrase in on, phrase
     assert "warning" not in on

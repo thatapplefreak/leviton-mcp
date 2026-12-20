@@ -108,13 +108,14 @@ checks listed in the README under "Sharing one host name".
 
 - A tunnel port of its own (8443) was tried first: it answered from the public
   internet, Grok Bot signed in there and called `list_panels`, and Claude never
-  contacted it. It was turned off again.
-- After the move behind nginx, Claude and Grok Bot each signed in at the shared-name
-  address: the log showed both discovery documents read, the GitHub sign-in and
-  approval in a browser, a token issued, and their requests accepted.
+  contacted it. It was turned off again (`tailscale funnel --https=8443 off`).
+- After the move behind nginx, Claude signed in at the shared-name address: the log
+  showed both discovery documents read, the GitHub sign-in and approval in a browser,
+  a token issued, and its requests accepted. Grok Bot signed in there too and its
+  requests were accepted.
 - Not run: the layout for a server alone on its host name
-  (`tailscale funnel --bg 8766`). No command had been sent over HTTP when this was
-  written.
+  (`tailscale funnel --bg 8766`). No tool had been called at the shared-name address,
+  and no command had been sent over HTTP, when this was written.
 
 **Still to do for step 3** ([issue #8](../../../issues/8)). Each check is read-only for
 the server; those marked *owner* need someone in the home:

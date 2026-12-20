@@ -490,7 +490,7 @@ def build_server(
         back on: this is not refused, so mention it to the owner when it may apply.
         The server waits up to about 25 seconds for the panel to report, and the outcome
         says whether the panel reported the circuit off or only the cloud accepted the
-        request. This tool has not yet been run against the real service."""
+        request. This tool has been run against the real service once, on one circuit."""
         return await circuits.switch_off_circuit(circuit, panel)
 
     @mcp.tool(annotations=_CIRCUIT)
@@ -501,8 +501,8 @@ def build_server(
         off at its handle or tripped cannot be switched on remotely: it has to be switched
         on or reset at the panel by a person. The server waits up to about 25 seconds for
         the panel to report, and the outcome says whether the panel reported the circuit on
-        or only the cloud accepted the request. This tool has not yet been run against the
-        real service."""
+        or only the cloud accepted the request. This tool has been run against the real
+        service once, on one circuit."""
         return await circuits.switch_on_circuit(circuit, panel)
 
     return mcp
