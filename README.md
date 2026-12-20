@@ -9,18 +9,21 @@ has used and what it cost, and how much the home is drawing now. Built on
 
 - **Commands for lights, fans and appliances.** Turn on and off, set a light's
   brightness, set a fan's speed.
-- **Circuit switching: not yet run against the real service.** Switch one named
-  metered circuit off, or back on. Every switch-off that was sent carries a
-  switch-off warning: power to everything on the circuit was cut (or may have been),
-  the circuit still looks on at its handle in the panel, and it is not safe to work
-  on. The result says whether the panel itself reported the new state. The two
-  requests were confirmed once in a supervised live test; the server's own circuit
-  tools have only run against made-up data (see [Circuit switching](#circuit-switching)).
+- **Circuit switching: run live on one circuit only.** Switch one named metered
+  circuit off, or back on. Every switch-off that was sent carries a switch-off
+  warning: power to everything on the circuit was cut (or may have been), the
+  circuit still looks on at its handle in the panel, and it is not safe to work on.
+  The result says whether the panel itself reported the new state. The two requests
+  were confirmed by hand in a supervised live test on 2026-12-14, and the server's
+  own circuit tools passed one supervised live check on 2026-12-20, on one two-pole
+  circuit drawing nothing. Other kinds of circuit, and every outcome but `reported`
+  and an already-off `not_sent`, have run against made-up data only (see
+  [Circuit switching](#circuit-switching)).
 - **History and occupancy.** The HTTP service (or the recorder) stays connected to
   the cloud and records each change it sees, and says when it was not watching.
-  Assistants can read which rooms are occupied. **First run against the real
-  service on 2026-12-13**, while the home was quiet: no real change has been
-  recorded yet.
+  Assistants can read which rooms are occupied. **Run against the real service on
+  2026-12-13 and 2026-12-14**: about 21 hours on one connection, with real changes
+  recorded, then a reconnect and a token renewal.
 - **Results say what is known.** A device command returns as soon as the cloud
   answers, and reports what the cloud accepted and now records, never that a device
   changed: nothing the cloud sends shows that. A circuit, unlike a device, gives a
@@ -45,16 +48,16 @@ has used and what it cost, and how much the home is drawing now. Built on
 
 Build step 4 of 4: **circuit switching**, on top of step 1's reads, step 2's commands
 and step 3's always-on connection (history and occupancy). All four steps are built.
-Circuit switching is built and tested against made-up data only: the server's circuit
-tools have **not yet been run against the real service** ([issue #9](../../issues/9)).
-The two requests they send were confirmed once, by hand, in a live test the owner
-supervised on 2026-12-14.
+The two circuit requests were confirmed once, by hand, in a live test the owner
+supervised on 2026-12-14, and the server's own circuit tools passed live check LC1,
+on one circuit, on 2026-12-20. The other circuit live checks are still to do
+([issue #10](../../issues/10)).
 
 | | |
 |---|---|
-| Run live | Every read tool, over stdio, against one real account. The commands, on 2026-12-12, against one dimmable light and one fan, through the research script with its guards: first the step 2 code, which still waited for each device's own message, then the current code, which reports cloud acceptance only ([issue #5](../../issues/5); see the [live checks](#live-checks) below). |
-| First run live | **The always-on connection, the recorder (`--transport record`), `history` and `occupancy`** ([issue #7](../../issues/7)): on 2026-12-13 the recorder connected to the real service and was watched for about half an hour, and both tools answered from a separate process while it ran (see the [live checks](#live-checks) below). The home was quiet, so no real change has been recorded yet. |
-| Not yet run live | **`switch_off_circuit` and `switch_on_circuit`**, the circuit states in `list_panels`, and the research script's circuit mode ([issue #9](../../issues/9); see [Live checks](#live-checks)). Recording a real change, the hourly home read, a reconnect and its backoff, the 90-second silence limit, and a renewed token on an open connection: these have run against made-up data and a fake connection only. `set_device_kind`. |
+| Run live | Every read tool, over stdio, against one real account. The commands, on 2026-12-12, against one dimmable light and one fan, through the research script with its guards: first the step 2 code, which still waited for each device's own message, then the current code, which reports cloud acceptance only ([issue #5](../../issues/5)). **The always-on connection, the recorder (`--transport record`), `history` and `occupancy`** ([issue #7](../../issues/7), [issue #8](../../issues/8)): on 2026-12-13 and 2026-12-14 the recorder ran for about 21 hours on one connection and recorded real changes, including two sent through the server's own tools; then the 90-second silence limit, a reconnect after the first backoff step, a renewed token and a clean stop each ran once (see the [live checks](#live-checks) below). The recorder's systemd unit, installed and started on 2026-12-20. |
+| First run live | **`switch_off_circuit` and `switch_on_circuit`**, the circuit states in `list_panels`, and the research script's circuit mode: live check LC1 on 2026-12-20, one run on one two-pole circuit drawing nothing, which was switched off and back on (see [Live checks](#live-checks)). |
+| Not yet run live | Every other circuit case: a single-pole circuit, a circuit under load, a circuit off at its handle, tripped or locked, an offline panel, the pending, failed and unknown states, an invalid token ([issue #10](../../issues/10)). The later reconnect backoff steps. A command from the brand's own app while recording. The recorder's unit restarting after a failure, or starting at boot. `set_device_kind`. |
 | Not yet | HTTP mode against real clients. Two-factor sign-in (the server stops with an error). |
 
 An account with more than one home is refused: no tool takes or returns a brand ID.
@@ -120,10 +123,11 @@ command can run `uv run leviton-mcp` the same way.
 
 ### Record the history (record mode)
 
-> **First run on 2026-12-13.** The command below was run against the real service
-> and watched for about half an hour, during which the home was quiet, so no real
-> change was recorded (see [Live checks](#live-checks)). The systemd example has
-> never been installed or started.
+> **Run live on 2026-12-13 and 2026-12-14.** The command below ran against the real
+> service for about 21 hours on one connection and recorded real changes; a reconnect,
+> a renewed token and a clean stop each ran once (see [Live checks](#live-checks)).
+> The systemd unit below was installed and started on 2026-12-20 and started first
+> time; a restart after a failure and a start at boot have not been seen yet.
 
 History is recorded only by a long-running process: the HTTP service, or this mode,
 which keeps the live connection and records the history but serves no tools and
@@ -134,10 +138,11 @@ uv run leviton-mcp --transport record     # Ctrl-C or SIGTERM stops it cleanly
 ```
 
 [`deploy/leviton-mcp-recorder.service`](deploy/leviton-mcp-recorder.service) is a
-systemd user unit for it (not yet run). Only one process records at a time: if the
-HTTP service and the recorder both run, whichever started first records and the other
-reads the files, and takes over within a minute if the first stops. A configuration
-error exits with status 2, as in the other modes.
+systemd user unit for it, installed with the two `systemctl --user` commands in its
+header (`link`, then `enable --now`; run on 2026-12-20). Only one process records at
+a time: if the HTTP service and the recorder both run, whichever started first records
+and the other reads the files, and takes over within a minute if the first stops. A
+configuration error exits with status 2, as in the other modes.
 
 ### Use it remotely (HTTP mode)
 
@@ -219,8 +224,8 @@ error lists the real names and nothing is substituted.
 | `set_brightness` | Set a `brightness` from 1 to 100 on a dimmable light or the lights of a target. A value outside a light's own range is set to the nearest allowed value, and the result says what was set. A light that is off is turned on. Lights that cannot dim are skipped (refused when named). |
 | `set_speed` | Set a fan, or the fans of a target, to `low`, `medium`, `high` or `max`. A fan that is off is turned on at that speed. |
 | `set_device_kind` | Set a device's kind override, or remove it with `no_override` (see [Kinds](#kinds)). |
-| `switch_off_circuit` | Switch off one metered `circuit`, by name (with its `panel` when two panels share the name). Returns a switch-off warning whenever the request was sent. Annotated destructive. Not yet run against the real service. |
-| `switch_on_circuit` | Switch on one metered `circuit` that is remotely off. A circuit off at its handle or tripped is not sent anything: it has to be switched on or reset at the panel. Annotated destructive. Not yet run against the real service. |
+| `switch_off_circuit` | Switch off one metered `circuit`, by name (with its `panel` when two panels share the name). Returns a switch-off warning whenever the request was sent. Annotated destructive. Run live once, on one circuit (live check LC1). |
+| `switch_on_circuit` | Switch on one metered `circuit` that is remotely off. A circuit off at its handle or tripped is not sent anything: it has to be switched on or reset at the panel. Annotated destructive. Run live once, on one circuit (live check LC1). |
 | `history` | The changes this machine recorded, newest first: on, off, a new brightness or speed, a room becoming occupied or empty, with where each came from. Filters: one `device`, a `room`, a `kind`, `changes` (`all`, `state`, `occupancy`), `since` and `until` (ISO 8601; without an offset, the home's local time; default the last 24 hours), `limit` (1 to 500, default 50). Also the monitoring windows and the gaps for the period. Reads files on this machine only, never the cloud (see [History and occupancy](#history-and-occupancy)). |
 | `occupancy` | Each device that reports occupancy, by room: `occupied` or `empty` as the cloud last recorded it, its online flag, and `since` when the history shows it. Optional `room`. Says so when no device reports occupancy. |
 
@@ -296,12 +301,15 @@ and no cooldown, and a restart clears it.
 
 ## Circuit switching
 
-> **Not yet run against the real service.** The two requests below were confirmed
-> once, by hand, in a live test the owner supervised on 2026-12-14, on one two-pole
-> circuit drawing nothing (`research/API.md`, "Circuit switching"). The server's own
-> circuit tools, the watch and every outcome other than the panel reporting in time
-> have run against made-up data and a fake panel only. The live checks still needed
-> are listed under [Live checks](#live-checks).
+> **Run live on one circuit only.** The two requests below were confirmed once, by
+> hand, in a live test the owner supervised on 2026-12-14, on one two-pole circuit
+> drawing nothing (`research/API.md`, "Circuit switching"). On 2026-12-20 the server's
+> own circuit tools passed live check LC1 on that same circuit, with the owner
+> watching the panel: one switch-off and one switch-on, each `reported` after about
+> 2 seconds of watching, and a second switch-off that sent nothing (`already_off`).
+> Every other kind of circuit and every other outcome have run against made-up data
+> and a fake panel only. The live checks still needed are listed under
+> [Live checks](#live-checks).
 
 `switch_off_circuit` and `switch_on_circuit` act on exactly one metered circuit, named
 exactly (case ignored), with the panel named too when two panels have a circuit of
@@ -314,8 +322,8 @@ carries `switch_off_warning`, naming the circuit and its panel, whatever the out
 - Power to everything on that circuit was cut (`reported`), or may have been (any
   other outcome). The server cannot know what a circuit feeds.
 - A circuit switched off this way **still looks on at its handle** in the panel: the
-  handle does not move, only an indicator on the circuit shows it is off (seen in the
-  live test). It must not be treated as safe to work on.
+  handle does not move, only an indicator on the circuit shows it is off (seen in both
+  live tests). It must not be treated as safe to work on.
 
 The tool description and the server instructions add that switching off the circuit
 that feeds the machine this server runs on, the home's internet connection or the
@@ -338,7 +346,7 @@ server does not know what a circuit feeds and refuses nothing for that reason. A
 | Already in the asked state | `not_sent`, `already_off` or `already_on`. |
 | Handle on, remote switch on (switch-off) or off (switch-on) | One request is sent. |
 
-Only the last row sends, and it is the case seen in the live test. A single-pole
+Only the last row sends, and it is the case seen in the live tests. A single-pole
 circuit, or one drawing power (or with no draw reading) for a switch-off, is switched
 when asked and flagged `untested` with an `untested_note`.
 
@@ -360,7 +368,7 @@ a timeout, a server error, a 401 or a lost answer.
 
 **The watch.** The answer to the request still shows the old state; the circuit's
 record changes only when the panel reports back (about 1.5 to 2 seconds in the live
-test). So after a 200, after no answer, or after any status but a 4xx, the server
+tests). So after a 200, after no answer, or after any status but a 4xx, the server
 reads the circuit's own panel list (the same confirmed read `list_panels` uses) 1 s
 after the answer and then 1 s after each read ends, for at most 25 s in all, each read
 limited to 5 s. It stops as soon as the panel reports the requested state, or another
@@ -397,11 +405,14 @@ history, and nothing about them uses the live connection.
 
 ## History and occupancy
 
-> **First run against the real service on 2026-12-13, while the home was quiet.**
-> The connection, the monitoring window and both tools worked live, but no real change
-> has been recorded yet: what is recorded for a change, where it came from, and the
-> hourly read have run against made-up data and a fake live connection only. The live
-> checks still to do are listed under [Live checks](#live-checks).
+> **Run against the real service on 2026-12-13 and 2026-12-14.** The recorder ran for
+> about 21 hours on one connection and recorded 119 real changes live on 16 devices,
+> none twice, and no hourly read found a change the live connection had missed. A
+> reconnect after a silence, a renewed token and a clean stop each ran once. Not yet
+> seen live:
+> a command from the brand's own app, the later reconnect backoff steps, and a change
+> found in an hourly read. The live checks still to do are listed under
+> [Live checks](#live-checks).
 
 **What is recorded.** A *change* is one moment a device's state became different: on,
 off, a new brightness, a new speed, or its room becoming occupied or empty (for the
@@ -413,10 +424,10 @@ live:
 
 | `source` | `via` | |
 |---|---|---|
-| `this_server` | `cloud_client` | This server (any of its processes, stdio included) asked the cloud for it moments before (a command request sent at most 10 s before, showing the requested value). It is what the cloud recorded, not proof the device acted. |
-| `elsewhere` | `cloud_client` | Another cloud client asked the cloud for it: the brand's app, another service, possibly a schedule. |
-| `elsewhere` | `no_cloud_client` | Reported without a cloud client, as changes made at the device look. Whether schedules look like this too is not known. |
-| `unknown` | | Not seen live: found when the connection was made again (`found: at_reconnect`) or in the hourly read (`found: in_read`), with `between` instead of a time. |
+| `this_server` | `cloud_client` | This server (any of its processes, stdio included) asked the cloud for it moments before (a command request sent at most 10 s before, showing the requested value). It is what the cloud recorded, not proof the device acted. Seen live for two changes sent through this server's tools. |
+| `elsewhere` | `cloud_client` | Another cloud client asked the cloud for it: the brand's app or another service. Not yet seen live. |
+| `elsewhere` | `no_cloud_client` | Reported without a cloud client. Changes made at the device were recorded this way live, and so were two lights that came on seconds apart at a round time, which looked like a schedule: a schedule cannot be told apart from a change made at the device. |
+| `unknown` | | Not seen live: found when the connection was made again (`found: at_reconnect`, seen live after a reconnect) or in the hourly read (`found: in_read`), with `between` instead of a time. |
 
 To tell this server's commands apart, every command request is noted just before it
 is sent in a short-lived private journal (`sent-commands.jsonl`: time, the device's
@@ -465,8 +476,9 @@ record mode exits with status 1 so that its service restarts it.
 
 **Occupancy.** `occupancy` reads the cloud fresh, like `list_devices`. It gives
 `since` only when the history shows the latest change to that occupancy and the server
-has been monitoring without a gap since. Occupancy has so far only been seen reported
-together with an on or off change, so a room becoming occupied while its light is
+has been monitoring without a gap since. In about 21 hours of live recording,
+occupancy arrived together with an on or off change every time (36 of 36) and never
+alone, so a room becoming occupied while its light is
 already on may not be recorded.
 
 ## Kinds
@@ -552,9 +564,9 @@ its formatting is not kept.
   and backs off. After any failed sign-in the recorder causes no other for 15 minutes.
   Intervals use a monotonic clock, so a step of the wall clock cannot stretch or
   shrink them. A message the connection cannot handle ends it (and the window) rather
-  than leaving a window open without proof. Only the first connection has run against
-  the real service: the reconnects, their backoff, the silence limit and a renewed
-  token have not.
+  than leaving a window open without proof. Against the real service, the silence
+  limit, a reconnect after the first backoff step (5 s) and a renewed token have each
+  run once; the later backoff steps have not.
 - Worst cases per hour, from these rules: at most 4 login requests from the recorder
   while sign-in keeps failing (5 in a closed 60-minute span); while connections keep
   failing, 8 attempts in the first hour and 4 an hour after that; in the worst mix (a
@@ -674,47 +686,92 @@ about half an hour, then left running.
 - Every file it wrote was private to the owner, and the token appeared in none of them.
 - From a separate process, `history` and `occupancy` both answered while the recorder
   ran, said that another process was recording, and did not disturb it.
-- The home was quiet during the watch, so no change of any kind was recorded.
+- The home was quiet during that first half hour, so no change was recorded in it.
 
-**Still to do for step 3.** Recording a real change, the hourly home read, a
-reconnect and its backoff, the 90-second silence limit, and what happens when the
-token is renewed have still only run against made-up data. Each check is read-only
-for the server; those marked *owner* need someone in the home:
+**The always-on connection, 2026-12-13 and 2026-12-14** ([issue #8](../../issues/8)),
+with the recorder left running:
 
-- L1: leave the recorder connected for a day. Half an hour is done: a message about
-  once a minute, and the idle connection stayed open (the silence limit is 90 s). A
-  full day is not.
-- L2 (owner): does a change from the brand's app, and one from a schedule, carry the
-  cloud client marker?
+- It ran for about 21 hours on one connection with no reconnect, sign-in, warning or
+  error, and recorded 119 changes live on 16 devices: on, off, brightness, speed,
+  occupied and empty.
+- No change was recorded twice, and no device showed two "on" or two "off" changes in
+  a row. None of the hourly home reads found a change the live connection had missed,
+  and a fresh read of the cloud matched the recorder's view of every device.
+- Changes made at the device were recorded `elsewhere` with no cloud client. Two
+  changes sent through the server's own tools while the recorder listened were
+  recorded `this_server` with a cloud client.
+- Occupancy arrived together with an on or off change every time (36 of 36), never
+  alone.
+- Two lights that came on at a round time, seconds apart, looked like a schedule and
+  were recorded like any change made at the device: a schedule cannot be told apart
+  from a change made at the device.
+- Devices also send messages carrying an energy-consumption figure on the live
+  connection. They are not changes, and the recorder ignores them.
+- A reconnect: the recorder process was frozen for about four minutes and resumed, and
+  a light was switched on meanwhile. On resume the silence limit fired and the
+  monitoring window ended at the time of the last message before the freeze. The
+  recorder reconnected after the first backoff step (5 s), the home read met two
+  passing HTTP 502 answers and each was retried once, a new window started, and the
+  change made during the freeze was recorded as found at the reconnect, with a
+  `between` interval and source `unknown`.
+- A renewed token: with the sign-in secrets set up, the recorder was restarted with its
+  cached token edited to come due a few minutes later. Within a minute of it coming
+  due, the token check signed in (one login request), the cache was rewritten, the
+  window ended with reason `token_renewed` at the last message, and the recorder
+  reconnected at once with the new token.
+- A clean stop on SIGTERM ended the window with reason `server_stopped`. A machine
+  restart later stopped the recorder cleanly; when it was started again, it recorded
+  the changes it had missed with a `between` interval spanning the gap.
+
+**The recorder's systemd unit, 2026-12-20.** A recorder started by hand was stopped
+with SIGTERM and ended its window cleanly. Then
+[`deploy/leviton-mcp-recorder.service`](deploy/leviton-mcp-recorder.service) was
+installed with the commands in its header and started first time: the service became
+active, the recorder took the lock, the live connection was ready with every device
+subscribed about a second later, and a monitoring window started. There was one
+recorder process and no warning.
+
+**Still to do for step 3** ([issue #8](../../issues/8)). Each check is read-only for
+the server; those marked *owner* need someone in the home:
+
+- L1: done: about 21 hours on one connection (above).
+- L2 (owner): does a change from the brand's app carry the cloud client marker? Not
+  yet seen. A change that looked like a schedule did not carry it (above).
 - L3 (owner): is the marker's value the same for this server's commands and the
-  brand's app on the same account?
-- L4: renew the token while a connection is open: does it keep delivering, get closed,
-  or go quiet?
+  brand's app on the same account, so that the two can be told apart only by timing?
+- L4: partly done: a renewal ran live and the recorder reconnected at once on the new
+  token (above). Whether a connection left open keeps delivering after a renewal was
+  not checked.
 - L5: the change reason values against known causes (not interpreted in code).
-- L6 (owner): is occupancy ever sent without an on or off change?
+- L6: done: occupancy arrived with an on or off change 36 times out of 36, never alone.
 - L7: does the cloud's occupancy record follow the pushed value within seconds?
-- L8 (owner): a wall-control press, observed: recorded `elsewhere`/`no_cloud_client`?
+- L8: done: changes made at the device were recorded `elsewhere`/`no_cloud_client`.
 - L9: do "not ready", "challenge" or "deleted" ever arrive on a long-lived connection?
 - L10: one day of recording in HTTP mode: windows, reconnect reasons, reconciliation
   findings, file sizes.
+- L11: the later backoff steps (30 s and after), which have run against a fake
+  connection only.
+- L12: what `history` says from another process while the recorder's status is stale.
+- L13: the recorder's unit restarting after a failure, and starting at boot.
 
-**Circuit switching, still to do** ([issue #9](../../issues/9)). None has been run.
-Each circuit command in a check needs the owner to name the circuit and the time;
-results go in `research/API.md` without home data:
+**Circuit switching** ([issue #9](../../issues/9); follow-ups in
+[issue #10](../../issues/10)). Each circuit command in a check needs the owner to name
+the circuit and the time; results go in `research/API.md` without home data:
 
-- LC1: end to end with the server's own tools, in one run of the research script's
-  circuit mode (`research/tools/server_live.py --circuit <name>`, usage at the top of
-  the file), on the circuit tested on 2026-12-14, on at the start: `list_panels`,
-  `switch_off_circuit` (one request, `reported`, both warnings' text), `list_panels`
-  (`remotely_off`, the owner confirms the handle stayed on), `switch_off_circuit` again
-  (`not_sent`, `already_off`), `switch_on_circuit` (`reported`), `list_panels` (`on`).
-  The script stops at once, sending nothing more, if a circuit command ends other than
-  `reported` or `not_sent`; it never sends one direction twice in a row, nor more
-  requests than circuit commands listed. It sends nothing to put the circuit back: its
-  last line says whether the circuit is as it started, read again for 30 s for a late
-  report, and if not, that the owner must switch it on or off from the brand's app and
-  confirm it at the panel. Check the requests, the number of watch reads, the timings,
-  no websocket and nothing to a hub.
+- LC1: done on 2026-12-20, with the owner watching the panel, in one run of the
+  research script's circuit mode (`research/tools/server_live.py --circuit <name>`,
+  usage at the top of the file) on the circuit tested on 2026-12-14: two-pole, on and
+  drawing nothing. A dry run first sent nothing, as designed. In the real run,
+  `switch_off_circuit` sent one request and returned `reported` after watching for
+  about 2 seconds, with the circuit remotely off and its handle on; `list_panels`
+  showed it `remotely_off`; a second `switch_off_circuit` sent nothing (`not_sent`,
+  `already_off`) and repeated the note that the handle still shows on;
+  `switch_on_circuit` sent one request and returned `reported` after about 2 seconds,
+  with the circuit on; `list_panels` showed it `on`. The circuit was off for about
+  4 seconds. The run log held exactly two requests, with the two confirmed bodies and
+  status 200, and no refused request. The script's final 30-second re-read ended "as
+  it started (on)". The owner saw the circuit's indicator show off and then on again,
+  and the handle did not move.
 - LC2: a single-pole circuit, off and on.
 - LC3: a circuit drawing power, off and on: does the panel report the same way and as
   fast, and what does the stored draw show afterwards?
@@ -730,19 +787,17 @@ results go in `research/API.md` without home data:
 - LC9: when the pending, failed, error, over-voltage, unknown and not-reporting values
   appear in practice.
 - LC10: how long the panel takes to report across LC1 to LC3, and whether 25 s is
-  right.
+  right. LC1: about 2 seconds each way.
 - LC11: whether a read about once a second for 25 s ever draws a rate limit.
 - LC12: the circuit request with an invalid token: 401, and nothing changes.
 - LC13 (only if the owner wants it): whether the cloud refuses a request outside the
   app's conditions.
 - LC14: whether the second pole's handle field is ever filled in.
 
-**Still to do** (each needs the owner; not needed before the current commands are
-used):
-
-1. A press of the wall control: what the cloud records and sends (needed by step 3).
-2. How current the online flag is when a device loses power and comes back (the
-   offline refusal relies on it).
+**Still to do** (needs the owner; not needed before the current commands are used):
+how current the online flag is when a device loses power and comes back (the offline
+refusal relies on it). What the cloud records for a change made at the device is now
+settled (step 3 above).
 
 What the devices physically do with a brightness sent while off, or with a value at
 the end of the range, needs someone watching; it is not required here.

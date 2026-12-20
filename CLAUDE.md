@@ -4,7 +4,7 @@ An MCP server that lets the owner's AI assistants control the lights, fans and a
 
 This file is the standing brief for AI coding assistants working in this repository. The rules below are not suggestions. Use the words in `GLOSSARY.md`; decision records are in `docs/adr/`.
 
-**Status:** requirements were agreed with the owner on 2026-12-11. All four steps are implemented. Steps 1 (reads), 2 (commands) and 3 (history and occupancy) were built first. Commands report cloud acceptance only (`docs/adr/0004`) and were checked against two real devices on 2026-12-12. The always-on connection (step 3) had its first real run, in record mode, on 2026-12-13 and has not yet recorded a real change (issue #7). Step 4 (circuit switching) is implemented and tested against made-up data; its two requests were confirmed once, sent by hand, in a live test the owner supervised on 2026-12-14, but the server's own circuit tools have not yet been run against the real panel (issue #9).
+**Status:** all four steps are implemented. Device commands were checked against two real devices on 2026-12-12. The always-on connection has recorded real changes, and a reconnect and a token renewal were exercised live (2026-12-13 and 2026-12-14). The circuit requests were confirmed by hand on 2026-12-14, and the server's own circuit tools passed live check LC1 on one circuit on 2026-12-20. The remaining live checks are listed in the README and the open issues (#6, #8, #10).
 
 ## Scope and build order
 

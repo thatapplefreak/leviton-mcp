@@ -166,8 +166,8 @@ IotWhem             data: {"IotCt": [{"id": <ct id>, "power": …, "activePower"
 - Not verified: how accurate the stored watts are. One leg of the grid CT (`activePower2`) did not change for about an
   hour while the other leg changed several times. A check against the following hour's kWh has not been done.
 
-Remote trip / remote on appear to be `PATCH /ResidentialBreakers/{id}` with `remoteTrip` / `remoteOn`. This comes from the app's
-code only: the request has never been sent, so its format is unverified. Whether the server offers it is the owner's decision.
+✅ Remote trip / remote on are `PATCH /ResidentialBreakers/{id}` with `{"remoteTrip": true}` / `{"remoteOn": true}`,
+confirmed live on 2026-12-14 and used by the server since: see [Circuit switching](#circuit-switching-supervised-live-test-2026-12-14).
 
 ## Energy history (all ✅)
 
@@ -231,7 +231,8 @@ The per-device `energyConsumptionFor*` endpoints were not needed and remain unex
   echo. (None of those 4 commands got a device report either way, so its effect on the report is not measured.)
 - Server sends `{"type":"keepalive"}` periodically.
 - ✅ On an idle connection, with nothing changing in the home, the cloud sent a message about once a minute, and the
-  connection stayed open for at least half an hour (2026-12-13).
+  connection stayed open for at least half an hour (2026-12-13). A later run kept one connection open for about
+  21 hours with no reconnect (see [Long-running recording](#long-running-recording-2026-12-13-and-2026-12-14)).
 - ✅ Updates: `{"type":"notification","notification":{"event":"saved","modelName","modelId","data":{…}}}`
   (`event` can also be `deleted` per the app's code).
 - ✅ One command produces up to two notifications for the switch:
@@ -274,8 +275,42 @@ the sign-in and subscriptions. Nine notifications arrived from four devices, all
 - As before, each message repeats housekeeping fields (time zone, coordinates, `canSetLevel`, `lastUpdated`), which
   are not changes.
 
-Not established: whether a command from the brand's own app or a schedule carries `client_id` (expected, unverified),
-what the `chgReason` values mean, and whether `motionOccupied` is ever pushed without a `power` change.
+Not established: whether a command from the brand's own app carries `client_id` (expected, unverified), and what the
+`chgReason` values mean. What looked like a schedule arrived without `client_id`, and `motionOccupied` was never seen
+without a `power` change in about 21 hours (see below).
+
+### Long-running recording (2026-12-13 and 2026-12-14)
+
+✅ The server's recorder ran against the real account, subscribed to every switch, and its results were checked against
+reads of the cloud:
+
+- ✅ About 21 hours on one connection with no reconnect, sign-in, warning or error. 119 changes were recorded live on
+  16 devices: on, off, brightness, speed, occupied and empty. No change was recorded twice, no device showed two "on" or
+  two "off" changes in a row, none of the hourly reads of the home found a change the live connection had missed, and a
+  fresh read of the cloud matched the recorder's view of every device.
+- ✅ Changes made at the device arrived without `client_id` and were recorded `elsewhere` (no cloud client). Two
+  changes sent through the server's own tools while the recorder listened arrived with `client_id` and were recorded
+  `this_server`.
+- ✅ `motionOccupied` arrived together with a `power` change every time (36 of 36), never alone.
+- ✅ Two lights that came on at a round time, seconds apart, looked like a schedule and arrived like any change made at
+  the device, without `client_id`: a schedule cannot be told apart from a press at the device.
+- ✅ Switches also send messages on the websocket carrying an energy-consumption figure. They are not changes of state,
+  and the recorder ignores them.
+- ✅ A reconnect: the recorder process was frozen for about four minutes and resumed, and a light was switched on
+  meanwhile. On resume the 90-second silence limit fired, and the monitoring window ended at the time of the last
+  message before the freeze. The recorder reconnected after the first backoff step (5 s); the read of the home met two
+  passing HTTP 502 answers and each was retried once; a new window started, and the change made during the freeze was
+  recorded as found at the reconnect, with a `between` interval and source `unknown`.
+- ✅ Token renewal: with the sign-in secrets set up, the recorder was restarted with its cached login edited to come due
+  a few minutes later. Within a minute of it coming due, the token check signed in (one login request), the cache was
+  rewritten, the window ended with reason `token_renewed` at the last message, and the recorder reconnected at once with
+  the new token.
+- ✅ A clean stop on SIGTERM ended the window with reason `server_stopped`. A machine restart later stopped the recorder
+  cleanly; when it was started again, it recorded the changes it had missed with a `between` interval spanning the gap.
+
+Not yet seen: the later backoff steps; a command from the brand's own app (whether it can be told from this server's by
+anything but timing); what `history` says from another process while the recorder's status is stale; the `chgReason`
+values.
 
 ## Circuit switching (supervised live test, 2026-12-14)
 
@@ -322,16 +357,33 @@ From the web app's code (not exercised):
 - On the older hub (`ResidentialBreakerPanel`) the app offers only a trip, never a remote on.
 - Schedules switch breakers through the hub with a different request. Nothing here uses it.
 
+✅ (2026-12-20, live check LC1) **The server's own circuit tools, end to end**, run once through the research script's
+circuit mode with the owner watching the panel, on the same breaker as on 2026-12-14 (two-pole, on, drawing nothing).
+A dry run first sent nothing, as designed. In the real run:
+
+- `switch_off_circuit` sent one `{"remoteTrip": true}` and returned `reported` after watching for about 2 s: the
+  circuit remotely off, its handle on. `list_panels` then showed it remotely off.
+- A second `switch_off_circuit` sent nothing (`not_sent`, already off) and repeated the note that the handle still
+  shows on.
+- `switch_on_circuit` sent one `{"remoteOn": true}` and returned `reported` after about 2 s, the circuit on.
+  `list_panels` then showed it on. The circuit was off for about 4 s.
+- The run log held exactly two requests, the two confirmed bodies, each answered 200, and no refused request. The
+  script's final 30-second re-read ended "as it started (on)".
+- The owner saw the breaker's indicator show off and then on again; the handle did not move.
+- Timing: in this run the server's watch saw the hub's report after about 2 s each way, in line with the 1.5 to 2 s
+  seen on 2026-12-14 and well inside the 25-second watch.
+
 Not tested: a single-pole breaker; a breaker under load; remote on after an off made by hand or after a fault; a
 breaker with `locked` set; a request while the hub is offline; what the pending and failed `remoteState` values look
-like in practice; whether the cloud refuses the request when the app's conditions are not met.
+like in practice; whether the cloud refuses the request when the app's conditions are not met; the request with an
+invalid token.
 
 ## Still open (each needs a write, so needs the owner's go-ahead)
 
 - What a fan or dimmer physically does when given an out-of-range or in-between `brightness`, and whether a light that
   is off really comes on at the new brightness with no flash (the data cannot show it; someone must watch).
-- What a notification looks like when someone presses the physical switch (expected: `power` plus a `chgReason`).
-  Needs a person at the switch.
+- Whether a command from the brand's own app carries `client_id`, and whether it can be told from this server's by
+  anything but timing.
 - How quickly `connected` follows a switch going offline and back. Needs a device to take offline.
 - Why a read straight after a PATCH once showed a `brightness` other than the one just sent (see Switches).
 - Live power: how quickly and at what threshold the hub reports a change at `bandwidth: 0`, and what live mode adds.

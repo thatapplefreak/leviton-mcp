@@ -1,5 +1,6 @@
-# systemd user unit for the recorder: `leviton-mcp --transport record`. NOT YET RUN: this
-# example was written with step 3 and has never been installed or started.
+# systemd user unit for the recorder: `leviton-mcp --transport record`. Installed and
+# started with the two commands below on 2026-12-20. Not yet seen: a restart after a
+# failure, and a start at boot.
 #
 # It keeps the live connection to My Leviton open and records the history, serving no tools
 # and opening no listener. Use it when the HTTP service is not running; if both run, the
