@@ -60,7 +60,7 @@ All of it is built; not all of it has run against the real service.
 
 | | |
 |---|---|
-| Run live | Every read tool, over stdio. The device commands, on one dimmable light and one fan controller. The always-on connection, `history` and `occupancy`: about 21 hours on one connection, then a reconnect, a renewed token and a clean stop. `switch_off_circuit` and `switch_on_circuit`, once each, on one two-pole circuit drawing nothing. HTTP mode: sign-in from Claude and from Grok Bot behind a shared host name, and one read tool called by Grok Bot at an earlier address. |
+| Run live | Every read tool, over stdio. The device commands, on one dimmable light and one fan controller. The always-on connection, `history` and `occupancy`: about 21 hours on one connection, then a reconnect, a renewed token and a clean stop. `switch_off_circuit` and `switch_on_circuit`, once each, on one two-pole circuit drawing nothing. HTTP mode: sign-in from Claude and from Grok Bot (the only two platforms run against this server) behind a shared host name, and one read tool called by Grok Bot at an earlier address. |
 | Not yet run live | Every other circuit case: a single-pole circuit, a circuit under load, a circuit off at its handle, tripped or locked, an offline panel, and the pending, failed and unknown states ([issue #10](../../issues/10)). The later reconnect backoff steps. A command from the brand's own app while recording. `set_device_kind`. Any command over HTTP (no unit test calls a tool over HTTP either). |
 | Not built | Two-factor sign-in (the server stops with an error). |
 | Untested | Any other home, model, firmware or country. |
@@ -170,18 +170,22 @@ it. See [Sharing one host name](#sharing-one-host-name) below
 
 **Who gets in.** One GitHub account, matched by numeric ID *and* login. Only that
 account is given a token, and the account is checked again on every request. A
-signed-in client can only be sent back to an address on a fixed list (Claude's callback
-URLs and loopback ports by default).
+signed-in client can only be sent back to an address on a fixed list: the built-in
+callbacks of the major agent platforms (see [Clients](#clients)), plus any you add.
 
 **What anyone can do without signing in.** Register a client and start a sign-in,
 nothing more. A registration nobody signs in with is dropped after a day. A client may
 name itself by a URL instead of registering, which makes the server fetch that URL; it
-does so only for a URL on an `https` host from the callback list (Claude names itself
-this way, from `claude.ai`).
+does so only for a URL on `claude.ai` or `chatgpt.com`, the two hosts whose vendors
+document naming a client this way, or on an `https` host of a callback you added
+yourself. The host list is separate from the callback list on purpose: a stranger can
+make this server fetch a URL on any host in it and on no other.
 
 **Only approve a sign-in you started.** Anyone on the internet can start a sign-in:
 the host name is public, MCP clients register themselves, and the callback addresses
-on the list are shared by every user of that client. If someone sends you a link to
+on the list are shared by every user of that platform (ChatGPT's and Gemini's carry an
+id the platform assigns). The list covers many platforms, so a
+link can come from any of them. If someone sends you a link to
 this server's consent page and you approve it, their client may get every tool for up
 to a year, and nothing lists the clients that are signed in. The page is on your own
 host, shows the client's real callback address, and shows whatever client name the
@@ -203,8 +207,49 @@ Settings go in `~/.config/leviton-mcp/server.env`, copied from
 | `LEVITON_MCP_BASE_URL` | The public URL without the final `/mcp`: `https://<machine>.<tailnet>.ts.net`, or with a path prefix when a reverse proxy shares the name, `https://<machine>.<tailnet>.ts.net/leviton`. A prefix is plain segments of letters, digits, `-` and `_`. Refused at start: a URL ending in `/mcp`, a prefix that is one of the server's own addresses (`/auth`, `/token`, `/authorize`, `/register`, `/consent`, `/revoke`), a query, a fragment, credentials, and a host that is not a plain DNS name. A port is accepted, but Claude will not connect to one. |
 | `LEVITON_MCP_PORT` | Loopback port. Default `8766`. |
 | `LEVITON_MCP_GITHUB_LOGIN`, `LEVITON_MCP_GITHUB_USER_ID` | The allowed account. `gh api user --jq .id` prints the ID. |
-| `LEVITON_MCP_ALLOW_GROKBOT` | `true` also accepts Grok Bot's sign-in callbacks. |
-| `LEVITON_MCP_EXTRA_REDIRECT_URIS` | Exact callback URLs for other clients, comma-separated. Wildcards, credentials and non-local `http` are refused at start. The host of an `https` callback may also name clients by URL. |
+| `LEVITON_MCP_EXTRA_REDIRECT_URIS` | Exact callback URLs, comma-separated, added to the built-in ones (nothing removes a built-in one). Wildcards, credentials and non-local `http` are refused at start. The host of an `https` callback may also name clients by URL. |
+
+An old `LEVITON_MCP_ALLOW_GROKBOT` line in `server.env` is ignored: Grok Bot's
+callbacks are always on now.
+
+#### Clients
+
+Who may sign in never changes: the one GitHub account. What differs per client is the
+address sign-in returns to. These are on by default, with no setting:
+
+| Client | Callback addresses built in | Source | Run against this server |
+|---|---|---|---|
+| Claude (apps, Cowork) | `https://claude.ai/api/mcp/auth_callback`, and `https://claude.com/api/mcp/auth_callback` (announced, no longer on Claude's page) | Claude's connector documentation | Yes |
+| Claude Code | `http://localhost:<port>/callback`, `http://127.0.0.1:<port>/callback`, any port | Claude's connector documentation | No |
+| Grok Bot | `https://www.cursor.com/agents/mcp/oauth/callback`, `cursor://anysphere.cursor-mcp/oauth/callback` | Grok Build documentation; Grok Bot forum threads | Yes |
+| Cursor, Grok Build desktop | The same two, and `http://localhost:8787/callback` (covered by the loopback entry above) | Grok Build documentation. Cursor forum threads from September and October 2026 report Grok Bot registering all three in one request ([171877](https://forum.cursor.com/t/grok-bot-custom-mcp-oauth-fails-before-sign-in-redirect-uri-not-allowed/171877), [171867](https://forum.cursor.com/t/mcp-oauth-redirect-uri-mismatch-in-cursor-desktop/171867)) | No |
+| Grok (grok.com custom connector) | `https://grok.com/connectors-oauth-exchange-code/` | Operator reports only: xAI documents none | No |
+| ChatGPT | `https://chatgpt.com/connector_platform_oauth_redirect`, and `https://chatgpt.com/connector/oauth/<id>`, one id per connector (ChatGPT assigns the id; OpenAI does not describe it) | OpenAI's Apps SDK authentication documentation | No |
+| Gemini app | `https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-<id>` | Operator reports only ([177327](https://discuss.ai.google.dev/t/gemini-spark-custom-mcp-oauth-stops-after-302-callback-and-never-calls-token/177327), [186405](https://discuss.ai.google.dev/t/gemini-app-spark-custom-apps-mcp-oauth-never-exchanges-the-code-cannot-complete-request-on-oauth-redirect-googleusercontent-com/186405), [Square](https://developer.squareup.com/forums/t/mcp-allowlist-request-google-gemini-spark/27902)) | No |
+| Gemini CLI | `http://localhost:<port>/oauth/callback`, any port (its source builds `localhost` only) | Gemini CLI documentation and source | No |
+| Muse (Meta) | `https://agent.meta.ai/api/hatch/oauth/callback` | Operator reports only: Meta publishes none | No |
+
+"Run against this server: No" means the address is built in from documentation or
+reports and nobody has signed in with that client here yet. If one fails, the sign-in
+page says which callback it sent: put it in `LEVITON_MCP_EXTRA_REDIRECT_URIS` and open an issue.
+
+Left out on purpose: Gemini Enterprise and Gemini Team (their address,
+`https://vertexaisearch.cloud.google.com/oauth-redirect`, is for a client the
+administrator registers by hand, and this server only registers clients itself);
+`https://muse.ai/...` (another company's host, named by two reports only);
+`https://console.x.ai/connectors-oauth-exchange-code/` ([a single report](https://developer.squareup.com/forums/t/mcp-allow-request-grok/28038)); and the rest
+of Google's relay, `/r/<any project>` and `/a/<id>` (Google's general account-linking
+relay, which hands the code to whichever project owns the id, so allowing it would let
+any developer receive it). Only the `user_bound_custom-mcp-` prefix is allowed: a Google
+Cloud project ID cannot contain an underscore
+([Google's rules](https://docs.cloud.google.com/resource-manager/docs/creating-managing-projects)),
+so no developer's project can start with it.
+
+Some of these are shared by every user of that platform, and the ones with an id are
+per connector (the platform assigns the id, not the user). That is why the "Only
+approve a sign-in you started" rule above matters more with this list than with Claude alone.
+
+Restart the service after changing `server.env`.
 
 Secrets (in `secrets.env`): `LEVITON_MCP_GITHUB_CLIENT_ID` and
 `LEVITON_MCP_GITHUB_CLIENT_SECRET`. The key that signs this server's own tokens is
