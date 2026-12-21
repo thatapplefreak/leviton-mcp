@@ -16,7 +16,14 @@ pull request. Redact logs before pasting them.
 ## What counts
 
 - Reaching any tool over HTTP without signing in as the allowed GitHub account.
-- A sign-in that can be completed to an address that is not on the redirect list.
+- This server fetching a client's description from a host other than `claude.ai`,
+  `chatgpt.com` and the hosts of your own extra callbacks.
+- A sign-in that can be completed to an address that is not on the redirect list. The
+  list is the built-in callbacks of Claude, Grok, Grok Bot and Cursor, ChatGPT, Gemini
+  and Muse (README, "Clients") plus `LEVITON_MCP_EXTRA_REDIRECT_URIS`. A built-in
+  address that turns out to be wrong, or to let one user of a platform receive another
+  user's code, counts. The Gemini entry is from operator reports only. Only Claude
+  and Grok Bot have been run against the server.
 - A secret, a token, the account's e-mail address, or an ID, serial number, address
   or coordinate of the home or its devices appearing in a tool result, an error
   message or a log line. Device, room, panel and circuit names are in tool results by

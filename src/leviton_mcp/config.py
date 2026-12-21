@@ -19,11 +19,6 @@ HTTP_HOST = "127.0.0.1"  # never configurable: only the tunnel faces the interne
 DEFAULT_HTTP_PORT = 8766  # subaru-mcp uses 8765 on the same machine
 
 
-def flag(env: Mapping[str, str], name: str) -> bool:
-    """Only the literal word "true" turns a flag on."""
-    return env.get(name, "").strip().lower() == "true"
-
-
 def _xdg(env: Mapping[str, str], variable: str, fallback: str) -> Path:
     base = env.get(variable)
     return (Path(base) if base else Path.home() / fallback) / APP_NAME
@@ -48,7 +43,6 @@ class Settings:
     http_port: int = DEFAULT_HTTP_PORT
     github_login: str | None = None
     github_user_id: int | None = None
-    allow_grokbot: bool = False
     extra_redirect_uris: tuple[str, ...] = ()
 
     @classmethod
@@ -61,7 +55,6 @@ class Settings:
             http_port=int_setting(env, "LEVITON_MCP_PORT", DEFAULT_HTTP_PORT, 1024),
             github_login=(env.get("LEVITON_MCP_GITHUB_LOGIN") or "").strip() or None,
             github_user_id=int_setting(env, "LEVITON_MCP_GITHUB_USER_ID", 0, 0) or None,
-            allow_grokbot=flag(env, "LEVITON_MCP_ALLOW_GROKBOT"),
             extra_redirect_uris=tuple(
                 item.strip()
                 for item in env.get("LEVITON_MCP_EXTRA_REDIRECT_URIS", "").split(",")
