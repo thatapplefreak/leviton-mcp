@@ -1,0 +1,8 @@
+# Override for a later stack whose reverse proxy is another container on the
+# leviton-mcp network. Drops the host publish: the proxy reaches leviton-mcp:8766.
+#   docker compose -f compose.yaml -f compose.proxy.yaml up
+# Do not use this while host nginx still forwards to 127.0.0.1:8766.
+
+services:
+  leviton-mcp:
+    ports: !reset []

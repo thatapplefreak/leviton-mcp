@@ -19,7 +19,7 @@ Not in scope: rules that run on their own inside the server, Leviton scenes and 
 
 ## Shape
 
-- Standalone service built like `subaru-mcp`: Python with `uv`, FastMCP over streamable HTTP plus a stdio entry point, a systemd user service bound to localhost, GitHub sign-in limited to the owner's account, a Tailscale Funnel, 1Password for secrets.
+- Standalone service built like `subaru-mcp`: Python with `uv`, FastMCP over streamable HTTP plus a stdio entry point, a systemd user service bound to localhost, GitHub sign-in limited to the owner's account, a Tailscale Funnel, 1Password for secrets. A container image and Compose file are a second way to run the same HTTP server and recorder; the systemd units stay.
 - Copy `subaru-mcp`'s generic parts (sign-in, secrets loading, log scrubbing, limits, CI). Do not change `subaru-mcp` and do not create a shared library.
 - Clients: the Claude connector and Grok Bot over HTTPS, and Claude Code locally.
 - Public address: Claude connects on port 443 only, and the machine has one public name, which `subaru-mcp` already uses. So a reverse proxy (nginx) on loopback sits in front of both servers and this one is served under the path `/leviton` (`docs/adr/0005`). The proxy's own files are not in this repository (owner, 2026-12-20): do not add them back. The base URL carries that prefix; the address clients use is the base URL plus `/mcp`. Since 2026-12-20 (owner) `subaru-mcp` is served under `/subaru` on the same proxy, and the root answers 404. Do not change `subaru-mcp` from this repository.
