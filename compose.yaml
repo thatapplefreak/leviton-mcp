@@ -1,0 +1,97 @@
+# Standalone compose for leviton-mcp. The systemd units in deploy/ keep working.
+# A later stack can include these services: the HTTP server is reachable as
+# leviton-mcp:8766 on the leviton-mcp network, and the path prefix in
+# LEVITON_MCP_BASE_URL still works when a proxy container strips it.
+#
+# Settings: copy deploy/compose.server.env.example and
+# deploy/compose.secrets.env.example to files outside the repo, then:
+#   docker compose up --build
+# Host port defaults to 8766 on loopback. Override with LEVITON_MCP_HOST_PORT.
+
+name: leviton-mcp
+
+services:
+  leviton-mcp:
+    build: .
+    image: leviton-mcp:local
+    container_name: leviton-mcp
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    user: "10001:10001"
+    stop_grace_period: 20s
+    env_file:
+      - path: ${LEVITON_MCP_SERVER_ENV:-${HOME}/.config/leviton-mcp/compose.server.env}
+        required: true
+      - path: ${LEVITON_MCP_SECRETS_ENV:-${HOME}/.config/leviton-mcp/compose.secrets.env}
+        required: true
+    environment:
+      LEVITON_MCP_TRANSPORT: http
+      LEVITON_MCP_HTTP_HOST: "0.0.0.0"
+      LEVITON_MCP_PORT: "8766"
+      XDG_CONFIG_HOME: /config
+      XDG_STATE_HOME: /var/lib
+    volumes:
+      - leviton-mcp-config:/config/leviton-mcp
+      - leviton-mcp-state:/var/lib/leviton-mcp
+    ports:
+      # Host nginx or a tunnel on this machine reaches 127.0.0.1:${LEVITON_MCP_HOST_PORT}.
+      # A proxy container on the same network uses http://leviton-mcp:8766 instead.
+      - "127.0.0.1:${LEVITON_MCP_HOST_PORT:-8766}:8766"
+    expose:
+      - "8766"
+    networks:
+      - leviton-mcp
+    healthcheck:
+      test: ["CMD", "python", "/app/http-healthcheck.py"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  leviton-mcp-recorder:
+    build: .
+    image: leviton-mcp:local
+    container_name: leviton-mcp-recorder
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    user: "10001:10001"
+    stop_grace_period: 20s
+    command: ["leviton-mcp", "--transport", "record"]
+    env_file:
+      - path: ${LEVITON_MCP_SERVER_ENV:-${HOME}/.config/leviton-mcp/compose.server.env}
+        required: false
+      - path: ${LEVITON_MCP_SECRETS_ENV:-${HOME}/.config/leviton-mcp/compose.secrets.env}
+        required: true
+    environment:
+      LEVITON_MCP_TRANSPORT: record
+      XDG_CONFIG_HOME: /config
+      XDG_STATE_HOME: /var/lib
+    volumes:
+      - leviton-mcp-config:/config/leviton-mcp
+      - leviton-mcp-state:/var/lib/leviton-mcp
+    networks:
+      - leviton-mcp
+    healthcheck:
+      test: ["CMD", "python", "/app/recorder-healthcheck.py"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  leviton-mcp-config:
+    name: leviton-mcp-config
+  leviton-mcp-state:
+    name: leviton-mcp-state
+
+networks:
+  leviton-mcp:
+    name: leviton-mcp
+    # Not internal: the server must reach My Leviton and GitHub. A later proxy
+    # container joins this network and talks to leviton-mcp:8766.

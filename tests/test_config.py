@@ -9,6 +9,7 @@ from leviton_mcp.server import main
 def test_settings_from_env_applies_defaults():
     defaults = Settings.from_env({"XDG_CONFIG_HOME": "/etc/x", "XDG_STATE_HOME": "/var/lib/x"})
     assert defaults.http_port == 8766  # not subaru-mcp's 8765
+    assert defaults.http_host == "127.0.0.1"
     assert defaults.base_url is None
     assert defaults.token_path == Path("/var/lib/x/leviton-mcp/token.json")
     assert defaults.kind_overrides_path == Path("/etc/x/leviton-mcp/kind-overrides.json")

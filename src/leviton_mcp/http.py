@@ -1,7 +1,8 @@
 """Streamable HTTP with GitHub sign-in, for the Claude apps and other agent platforms.
 
-The server listens on loopback only; a tunnel (Tailscale Funnel) carries public
-HTTPS to it. Nothing here starts or configures the tunnel.
+The server listens on loopback by default; a tunnel (Tailscale Funnel) carries public
+HTTPS to it. Inside a container it may listen on every interface, and the published
+port or the proxy stays on host loopback. Nothing here starts or configures the tunnel.
 
 Access model: this server is an OAuth proxy in front of one GitHub OAuth app.
 An MCP client is sent to GitHub to sign in, and gets a token from this server
@@ -33,7 +34,7 @@ from starlette.responses import PlainTextResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from leviton_mcp import errors
-from leviton_mcp.config import HTTP_HOST, Settings
+from leviton_mcp.config import Settings
 from leviton_mcp.errors import HomeError
 from leviton_mcp.private_files import (
     ensure_private_dir,
@@ -465,7 +466,7 @@ def run_http(server: FastMCP, settings: Settings) -> None:
         raise HomeError(errors.AUTH_NOT_CONFIGURED, "Refusing to serve HTTP without auth.")
     _LOGGER.info(
         "Serving MCP on http://%s:%d%s for %s",
-        HTTP_HOST,
+        settings.http_host,
         settings.http_port,
         MCP_PATH,
         settings.base_url,
@@ -478,7 +479,7 @@ def run_http(server: FastMCP, settings: Settings) -> None:
     )
     server.run(
         transport="http",
-        host=HTTP_HOST,
+        host=settings.http_host,
         port=settings.http_port,
         path=MCP_PATH,
         show_banner=False,

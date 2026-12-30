@@ -17,6 +17,8 @@ wheels/
 .env
 *.env
 secrets*
+compose.server.env
+compose.secrets.env
 !*.env.example
 token.json
 kind-overrides.json

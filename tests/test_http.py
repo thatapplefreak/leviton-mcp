@@ -211,11 +211,21 @@ def test_oauth_secrets_resolve_like_the_others_and_are_scrubbed(http_settings):
     assert FAKE_CLIENT_SECRET not in redact(f"exchange failed with {FAKE_CLIENT_SECRET}")
 
 
-def test_the_listen_address_is_loopback_and_not_configurable():
+def test_the_listen_address_is_loopback_unless_a_container_asks_for_every_interface():
     assert HTTP_HOST == "127.0.0.1"
-    settings = Settings.from_env({"LEVITON_MCP_HOST": "0.0.0.0", "HOST": "0.0.0.0"})  # noqa: S104
-    assert not hasattr(settings, "host") and not hasattr(settings, "http_host")
-    assert settings.http_port == 8766
+    ignored = Settings.from_env({"LEVITON_MCP_HOST": "0.0.0.0", "HOST": "0.0.0.0"})  # noqa: S104
+    assert ignored.http_host == "127.0.0.1"
+    assert ignored.http_port == 8766
+    container = Settings.from_env({"LEVITON_MCP_HTTP_HOST": "0.0.0.0"})  # noqa: S104
+    assert container.http_host == "0.0.0.0"  # noqa: S104
+
+
+@pytest.mark.parametrize("value", ["192.0.2.7", "localhost", "::", "127.0.0.1:8766"])
+def test_any_other_listen_address_is_refused(value):
+    with pytest.raises(HomeError) as raised:
+        Settings.from_env({"LEVITON_MCP_HTTP_HOST": value})
+    assert raised.value.code == errors.AUTH_NOT_CONFIGURED
+    assert "LEVITON_MCP_HTTP_HOST" in raised.value.message
 
 
 def test_signing_key_is_created_once_private_and_reused(http_settings):
@@ -1053,3 +1063,14 @@ def test_serving_refuses_an_address_ending_in_a_slash_too(monkeypatch, brand, ht
     monkeypatch.setattr(server, "run", lambda **kwargs: served.update(kwargs))
     http.run_http(server, http_settings)
     assert [m.cls for m in served["middleware"]] == [http.RefuseTrailingSlash]
+    assert served["host"] == "127.0.0.1"
+
+
+def test_run_http_listens_on_the_container_address_when_asked(monkeypatch, brand, http_settings):
+    settings = dataclasses.replace(http_settings, http_host="0.0.0.0")  # noqa: S104
+    auth = http.build_auth(settings, OAuthSecrets("Ov23liFAKE", FAKE_CLIENT_SECRET), "k" * 64)
+    server = build_server(brand, settings, auth)
+    served = {}
+    monkeypatch.setattr(server, "run", lambda **kwargs: served.update(kwargs))
+    http.run_http(server, settings)
+    assert served["host"] == "0.0.0.0"  # noqa: S104

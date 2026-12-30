@@ -69,7 +69,8 @@ An account with more than one home is refused: no tool takes or returns a brand 
 
 ## Requirements
 
-- Linux (or WSL) with Python 3.14 and [`uv`](https://docs.astral.sh/uv/).
+- Linux (or WSL) with Python 3.14 and [`uv`](https://docs.astral.sh/uv/), or Docker
+  to run the image in [Run in a container](#run-in-a-container).
 - A My Leviton account with one home and no two-factor sign-in.
 - Optional: the [1Password CLI](https://developer.1password.com/docs/cli/) for
   secrets. For HTTP mode: a GitHub account and a tunnel that provides public HTTPS,
@@ -150,7 +151,9 @@ MCP client ──https, port 443──> tunnel (Tailscale Funnel) ──http─�
                                                                      └─ sign-in ──> GitHub OAuth app
 ```
 
-The server always listens on `127.0.0.1`; that is not configurable. It refuses to
+On the host the server listens on `127.0.0.1`. Inside a container it listens on
+every interface so a published port or a proxy on the container network can reach
+it; Compose still publishes that port on host loopback only. It refuses to
 start in HTTP mode unless the public URL, the allowed GitHub account and the OAuth
 app secrets are all present. Its default port, 8766, differs from `subaru-mcp`'s
 8765 so both can run on one machine.
@@ -375,6 +378,110 @@ Then point the tunnel at the proxy. This replaces what port 443 forwarded to bef
 ```sh
 tailscale funnel --bg --https=443 8764
 ```
+
+## Run in a container
+
+The image is a second way to run the HTTP server and the recorder. The systemd
+units in `deploy/` keep working. The reverse proxy and Tailscale stay on the host
+(or, later, in another container on the same Compose network). This repository
+does not ship the proxy.
+
+One image runs either process. Compose starts two services from it, matching the
+two systemd units: `leviton-mcp` (`--transport http`) and `leviton-mcp-recorder`
+(`--transport record`). They share one state volume. The recorder lock still lets
+only one of them record.
+
+### Build
+
+```sh
+docker build -t leviton-mcp:local .
+```
+
+The build uses a pinned Python 3.14 slim image and a locked `uv` install. The
+process runs as uid 10001. Secrets are not copied into the image.
+
+### Settings, secrets, volumes
+
+Copy the examples to files outside the repo:
+
+```sh
+mkdir -p ~/.config/leviton-mcp
+cp deploy/compose.server.env.example ~/.config/leviton-mcp/compose.server.env
+cp deploy/compose.secrets.env.example ~/.config/leviton-mcp/compose.secrets.env
+chmod 600 ~/.config/leviton-mcp/compose.secrets.env
+```
+
+`compose.server.env` holds the same non-secret settings as `server.env`, plus
+`LEVITON_MCP_HTTP_HOST=0.0.0.0`. The path prefix in `LEVITON_MCP_BASE_URL` works
+the same way as on the host: a proxy still strips `/leviton` and passes the public
+`Host` header.
+
+The image does not include the 1Password CLI. Put plain values in
+`compose.secrets.env`, resolved on the host (for example `op inject`). The
+existing `secrets.env` with `op://` references is for the systemd units.
+
+Named volumes:
+
+| Volume | Mount | Holds |
+|---|---|---|
+| `leviton-mcp-config` | `/config/leviton-mcp` | Kind overrides (`kind-overrides.json`) |
+| `leviton-mcp-state` | `/var/lib/leviton-mcp` | Token cache, signing key, OAuth state, history, recorder lock |
+
+To move existing host state across, stop the container, copy the files, and make
+them owned by uid 10001 with mode `0600` in a `0700` directory:
+
+```sh
+# After the volumes exist (docker compose up --no-start, or a first start):
+docker run --rm -v leviton-mcp-state:/state -v "$HOME/.local/state/leviton-mcp:/from:ro" \
+  python:3.14.11-slim-trixie \
+  sh -c 'cp -a /from/. /state/ && chown -R 10001:10001 /state && chmod 700 /state && find /state -type f -exec chmod 600 {} +'
+docker run --rm -v leviton-mcp-config:/config -v "$HOME/.config/leviton-mcp/kind-overrides.json:/from/kind-overrides.json:ro" \
+  python:3.14.11-slim-trixie \
+  sh -c 'cp /from/kind-overrides.json /config/ && chown 10001:10001 /config/kind-overrides.json && chmod 600 /config/kind-overrides.json'
+```
+
+Do not copy the live files while the systemd services are writing them.
+
+### Start
+
+If the systemd HTTP service is already listening on `127.0.0.1:8766`, publish a
+free port for a first try and leave that service alone:
+
+```sh
+LEVITON_MCP_HOST_PORT=18766 docker compose up --build
+curl -i -X POST -H "Host: 127.0.0.1:8766" http://127.0.0.1:18766/mcp    # must answer 401
+```
+
+The health check is that same POST: 401 means the server is up and still requires
+sign-in. It does not call My Leviton.
+
+Default Compose publishes `127.0.0.1:8766`, which is what host nginx already
+forwards to. A proxy container on the `leviton-mcp` network should use
+`http://leviton-mcp:8766` and the override that drops the host publish:
+
+```sh
+docker compose -f compose.yaml -f compose.proxy.yaml up
+```
+
+The proxy still strips the path prefix, passes the public `Host` header, and
+routes the three `.well-known` discovery addresses, as in
+[Sharing one host name](#sharing-one-host-name).
+
+### Switch from systemd, and back
+
+Suggested order, done by hand when you are ready to switch:
+
+1. Build the image and fill in the Compose env files.
+2. Stop the two user units (`leviton-mcp`, `leviton-mcp-recorder`). Do not stop
+   nginx or Tailscale.
+3. Copy state and kind overrides into the volumes, as above.
+4. Start Compose with the default publish on `127.0.0.1:8766`, so the existing
+   proxy keeps working.
+5. Check `curl -i -X POST http://127.0.0.1:8766/mcp` answers 401.
+
+To go back: `docker compose down` (volumes stay), then
+`systemctl --user start leviton-mcp leviton-mcp-recorder`. The host state
+directory is unchanged unless you copied container state back over it.
 
 ## Tools
 
@@ -766,6 +873,7 @@ uv run leviton-mcp --transport http    # loopback HTTP; needs the settings above
 uv run leviton-mcp --transport record  # the recorder only
 uv run pytest        # mocks only; a fixture blocks real network connections
 uv run ruff check . && uv run ruff format --check .
+docker build -t leviton-mcp:local .    # image only; CI builds it and does not push
 ```
 
 Tests drive the real MCP tools through FastMCP's in-memory client, with My

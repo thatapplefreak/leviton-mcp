@@ -1,0 +1,34 @@
+.git
+.github
+.venv
+.pytest_cache
+.ruff_cache
+.mypy_cache
+__pycache__
+*.py[oc]
+*.egg-info
+build
+dist
+wheels
+
+# Research downloads hold real home data and are not needed to run the server.
+research
+
+# Tests and docs stay on the host; the image only needs the package.
+tests
+docs
+CLAUDE.md
+GLOSSARY.md
+SECURITY.md
+
+# Secrets and runtime state never belong in the image.
+.env
+*.env
+secrets*
+!*.env.example
+token.json
+kind-overrides.json
+oauth_signing_key
+
+.claude
+.mcp.json
