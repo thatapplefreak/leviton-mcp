@@ -442,16 +442,22 @@ def run_child(slow, signals, *, hang_gets=False, circuit=False, calls=None):
     assert child.stdout is not None and child.stderr is not None
     for line in child.stdout:
         lines.append(line.rstrip("\n"))
-        for folder in leftover_token_dirs(tmpdir):
-            for path in folder.rglob("token.json"):
-                copies.append(
-                    (
-                        path,
-                        stat.S_IMODE(path.stat().st_mode),
-                        stat.S_IMODE(path.parent.stat().st_mode),
-                        stat.S_IMODE(folder.stat().st_mode),
-                    )
-                )
+        # Record the copy before the signal: cleanup can remove it as soon as the
+        # child handles SIGINT or SIGTERM, and a later line can race that removal.
+        if not copies:
+            for folder in leftover_token_dirs(tmpdir):
+                for path in folder.rglob("token.json"):
+                    try:
+                        copies.append(
+                            (
+                                path,
+                                stat.S_IMODE(path.stat().st_mode),
+                                stat.S_IMODE(path.parent.stat().st_mode),
+                                stat.S_IMODE(folder.stat().st_mode),
+                            )
+                        )
+                    except FileNotFoundError:
+                        continue
         while pending and pending[0][0] in line:
             os.kill(child.pid, pending.pop(0)[1])
     status = child.wait()
