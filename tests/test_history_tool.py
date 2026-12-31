@@ -376,25 +376,32 @@ async def test_pruning_removes_what_retention_no_longer_allows(
 
 
 async def test_an_unwritable_history_ends_the_window_and_recording_resumes(
-    live, settings, clock, make_recording_server
+    live, settings, clock, sleep, make_recording_server
 ):
+    # FakeSleep does not wait: without a hold the recorder retries at once, and after
+    # hold_after waits it blocks until release(). Hold while the file is unwritable so
+    # the history tool can be asked, then restore the file and let recording resume.
+    sleep.hold_after = 4
     async with Client(make_recording_server()) as client:
         await eventually(lambda: lines_of(settings, "window_started"))
         clock.advance(minutes=1)
         settings.history_path.chmod(0o400)  # read only: appends fail
         live.current.push(_lamp_off())
-        await eventually(lambda: live.current.closed_by_server)
+        await eventually(lambda: len(sleep.delays) == 4)
+        assert live.current.closed_by_server
         status = json.loads(settings.monitoring_status_path.read_text())
         assert status["state"] == "history_not_writable"
         result = await data(client, "history")
         assert result["monitoring"]["monitoring_now"] is False
         assert result["monitoring"]["state"] == "history_not_writable"
+        sleep.release()
         settings.history_path.chmod(0o600)
         await eventually(lambda: len(lines_of(settings, "window_started")) == 2)
     first_end = lines_of(settings, "window_ended")[0]
     assert first_end["reason"] == "history_not_writable"
     assert first_end["t"] == "2026-03-10T21:20:00.000Z"  # the last moment written
     assert lines_of(settings, "change") == []  # the change was not kept: the gap shows it
+    assert sleep.delays[:4] == [5.0, 30.0, 120.0, 300.0]
 
 
 def _lamp_off() -> str:
