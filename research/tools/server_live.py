@@ -40,6 +40,10 @@ What it does:
    and checks once more any device that differs. Once the restore has begun, SIGINT
    and SIGTERM do not stop it: each prints a line saying the restore continues. The
    result is also written to <new folder>/restore.json.
+   The cached token is copied into a private temporary folder (mode 0700, files 0600)
+   only after SIGINT and SIGTERM handlers are installed. That folder is removed on
+   every way out, including a signal during start-up. Leftover folders from a crashed
+   earlier run are removed at the next start when no live process still holds them.
 
 Its last lines are one per device: ``RESTORED <role>: <name>`` or
 ``NOT RESTORED <role>: <name>``. Exit status: 0 when every call ran and both were
@@ -119,6 +123,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import contextlib
 import importlib
 import json
@@ -159,6 +164,136 @@ CIRCUIT_COMMANDS = {"switch_off_circuit", "switch_on_circuit"}
 FIELD_DIRECTION = {"remoteTrip": "off", "remoteOn": "on"}  # the two circuit bodies' fields
 CIRCUIT_SETTLE = 30.0  # seconds the circuit is read after the calls, for a late report
 CIRCUIT_SETTLE_EVERY = 5.0
+LIVE_TMP_PREFIX = "leviton-live-"
+LIVE_TMP_PID = "pid"
+
+_active_live_tmp: Path | None = None
+_live_tmp_atexit_registered = False
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _discard_live_tmp(path: Path | None) -> None:
+    if path is None:
+        return
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _atexit_discard_live_tmp() -> None:
+    global _active_live_tmp
+    _discard_live_tmp(_active_live_tmp)
+    _active_live_tmp = None
+
+
+def sweep_stale_live_dirs(root: Path | None = None) -> None:
+    """Remove leftover token copies from earlier crashed harness runs.
+
+    Only a directory this user owns, named with the harness prefix, sitting directly
+    in the temp folder, and not held by another live process, is removed. A leftover
+    from this same process is removed too, unless it is the folder this run is using.
+    """
+    root = Path(tempfile.gettempdir() if root is None else root)
+    try:
+        entries = list(root.iterdir())
+        root_resolved = root.resolve()
+    except OSError:
+        return
+    active = None
+    if _active_live_tmp is not None:
+        with contextlib.suppress(OSError):
+            active = _active_live_tmp.resolve()
+    for entry in entries:
+        if not entry.name.startswith(LIVE_TMP_PREFIX):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            info = entry.stat()
+            if info.st_uid != os.getuid():
+                continue
+            resolved = entry.resolve()
+            if resolved.parent != root_resolved:
+                continue
+            if active is not None and resolved == active:
+                continue
+        except OSError:
+            continue
+        pid_path = entry / LIVE_TMP_PID
+        try:
+            pid = int(pid_path.read_text(encoding="utf-8").strip()) if pid_path.is_file() else None
+        except (OSError, ValueError):
+            pid = None
+        if pid is not None and pid != os.getpid() and _pid_is_alive(pid):
+            continue
+        _discard_live_tmp(entry)
+
+
+def prepare_live_tmp() -> Path:
+    """A private folder for this run's copy of the cached token."""
+    global _active_live_tmp, _live_tmp_atexit_registered
+    sweep_stale_live_dirs()
+    tmp = Path(tempfile.mkdtemp(prefix=LIVE_TMP_PREFIX))
+    os.chmod(tmp, 0o700)
+    pid_path = tmp / LIVE_TMP_PID
+    descriptor = os.open(pid_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()))
+    _active_live_tmp = tmp
+    if not _live_tmp_atexit_registered:
+        atexit.register(_atexit_discard_live_tmp)
+        _live_tmp_atexit_registered = True
+    return tmp
+
+
+def discard_live_tmp(tmp: Path | None) -> None:
+    global _active_live_tmp
+    _discard_live_tmp(tmp)
+    if tmp is not None and _active_live_tmp == tmp:
+        _active_live_tmp = None
+
+
+def copy_token_private(source: Path, destination: Path) -> str:
+    """Copy the cached login into *destination* as a mode 0600 file. Returns the token."""
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(destination.parent, 0o700)
+    data = source.read_bytes()
+    descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(data)
+    os.chmod(destination, 0o600)
+    token = json.loads(destination.read_text(encoding="utf-8"))["id"]
+    if not isinstance(token, str) or not token:
+        raise Stop("the cached token could not be read")
+    install_log_scrubbing()
+    register_secret(token)
+    return token
+
+
+def install_stop_handlers(
+    loop: asyncio.AbstractEventLoop, handler: Callable[[signal.Signals], None]
+) -> list[signal.Signals]:
+    handled: list[signal.Signals] = []
+    for number in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(number, handler, number)
+        handled.append(number)
+    return handled
+
+
+def remove_stop_handlers(loop: asyncio.AbstractEventLoop, handled: list[signal.Signals]) -> None:
+    for number in handled:
+        loop.remove_signal_handler(number)
 
 
 class Stop(Exception):
@@ -519,51 +654,65 @@ async def run(
     harness = Harness(out, targets, limit=args.limit, dry_run=args.dry_run, **harness_options)
     refuse_websockets(harness)
 
-    tmp = Path(tempfile.mkdtemp(prefix="leviton-live-"))
-    os.chmod(tmp, 0o700)
-    settings = Settings(config_dir=tmp / "config", state_dir=tmp / "state")
-    settings.state_dir.mkdir(mode=0o700, parents=True)
-    shutil.copyfile(token_file, settings.token_path)
-    os.chmod(settings.token_path, 0o600)
-    token = json.loads(settings.token_path.read_text())["id"]
-    install_log_scrubbing()
-    register_secret(token)
-
-    network = inner or httpx2.AsyncHTTPTransport(trust_env=False)
-    brand = connect(
-        settings,
-        transport=GuardTransport(harness, network),
-        env={},
-        op_reader=refuse_op,
-        timings=timings,
-    )
-    raw = httpx2.AsyncClient(base_url=BASE, transport=network, trust_env=False, timeout=30)
     loop = asyncio.get_running_loop()
     handled: list[signal.Signals] = []
+    tmp: Path | None = None
+    brand: Any = None
+    raw: httpx2.AsyncClient | None = None
+    resolve_task: asyncio.Task[Any] | None = None
+    calls_task: asyncio.Task[Any] | None = None
+    restoring = False
+    interrupted: signal.Signals | None = None
+    restored: dict[str, bool] | None = None
+    stopped = False
+
+    def on_signal(number: signal.Signals) -> None:
+        nonlocal interrupted
+        interrupted = interrupted or number
+        harness.log(kind="signal", signal=number.name, restoring=restoring)
+        if restoring:
+            echo(f"   {number.name} received: the restore is continuing, and ends with "
+                 "RESTORED or NOT RESTORED for each device")  # fmt: skip
+        elif calls_task is not None and not calls_task.done():
+            if harness.stop_reason is None:
+                harness.stop_reason = f"interrupted ({number.name})"
+                calls_task.cancel()
+            else:
+                echo(f"   {number.name} received: already stopping; the restore follows")
+        elif resolve_task is not None and not resolve_task.done():
+            resolve_task.cancel()
+        else:
+            echo(f"   {number.name} received: already stopping")
+
     try:
+        # Handlers first: a SIGTERM during start-up must still run the cleanup below.
+        handled = install_stop_handlers(loop, on_signal)
+        tmp = prepare_live_tmp()
+        settings = Settings(config_dir=tmp / "config", state_dir=tmp / "state")
+        token = copy_token_private(token_file, settings.token_path)
+
+        network = inner or httpx2.AsyncHTTPTransport(trust_env=False)
+        brand = connect(
+            settings,
+            transport=GuardTransport(harness, network),
+            env={},
+            op_reader=refuse_op,
+            timings=timings,
+        )
+        raw = httpx2.AsyncClient(base_url=BASE, transport=network, trust_env=False, timeout=30)
+        resolve_task = asyncio.create_task(resolve(brand, harness, raw, token))
         try:
-            await resolve(brand, harness, raw, token)
+            await resolve_task
+        except asyncio.CancelledError:
+            if interrupted is None:
+                raise
+            echo(f"STOPPED: interrupted ({interrupted.name})")
+            return 2
         except Exception as exc:
             echo(f"NOT STARTED: {exc}")
             return 1
         # From here on something may be sent, so every way out goes through the restore.
         calls_task = asyncio.create_task(_calls(brand, settings, harness, raw, token, calls))
-        restoring = False
-
-        def on_signal(number: signal.Signals) -> None:
-            harness.log(kind="signal", signal=number.name, restoring=restoring)
-            if restoring:
-                echo(f"   {number.name} received: the restore is continuing, and ends with "
-                     "RESTORED or NOT RESTORED for each device")  # fmt: skip
-            elif harness.stop_reason is None and not calls_task.done():
-                harness.stop_reason = f"interrupted ({number.name})"
-                calls_task.cancel()
-            else:
-                echo(f"   {number.name} received: already stopping; the restore follows")
-
-        for number in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(number, on_signal, number)
-            handled.append(number)
         try:
             await asyncio.wait({calls_task}, timeout=args.max_minutes * 60)
         except asyncio.CancelledError:  # the run itself was cancelled
@@ -590,16 +739,20 @@ async def run(
                 )
             )
     finally:
-        for number in handled:
-            loop.remove_signal_handler(number)
-        await raw.aclose()
-        await brand.close()
-        shutil.rmtree(tmp, ignore_errors=True)
-    if harness.stop_reason:
-        stopped = True
-    for target in targets:
-        echo(f"{'RESTORED' if restored[target.role] else 'NOT RESTORED'} {target.role}: "
-             f"{target.name}")  # fmt: skip
+        if raw is not None:
+            await raw.aclose()
+        if brand is not None:
+            await brand.close()
+        discard_live_tmp(tmp)
+        if restored is not None:
+            if harness.stop_reason:
+                stopped = True
+            for target in targets:
+                echo(f"{'RESTORED' if restored[target.role] else 'NOT RESTORED'} {target.role}: "
+                     f"{target.name}")  # fmt: skip
+        remove_stop_handlers(loop, handled)
+    if restored is None:
+        return 1
     if not all(restored.values()):
         return 1
     return 2 if stopped else 0
@@ -1040,35 +1193,59 @@ async def run_circuit(
         out, args.circuit, args.panel, limit=limit, dry_run=args.dry_run, echo=echo
     )
     refuse_websockets(harness)  # type: ignore[arg-type]
-    tmp = Path(tempfile.mkdtemp(prefix="leviton-live-"))
-    os.chmod(tmp, 0o700)
-    settings = Settings(config_dir=tmp / "config", state_dir=tmp / "state")
-    settings.state_dir.mkdir(mode=0o700, parents=True)
-    shutil.copyfile(token_file, settings.token_path)
-    os.chmod(settings.token_path, 0o600)
-    token = json.loads(settings.token_path.read_text())["id"]
-    install_log_scrubbing()
-    register_secret(token)
 
-    network = inner or httpx2.AsyncHTTPTransport(trust_env=False)
-
-    def brand() -> Any:
-        return connect(
-            settings,
-            transport=CircuitGuardTransport(harness, network),
-            env={},
-            op_reader=refuse_op,
-            timings=timings,
-        )
-
-    server_brand = brand()
-    reader = brand()  # the harness's own reads: the server closes its brand when it stops
-    raw = httpx2.AsyncClient(base_url=BASE, transport=network, trust_env=False, timeout=30)
     loop = asyncio.get_running_loop()
     handled: list[signal.Signals] = []
+    tmp: Path | None = None
+    server_brand: Any = None
+    reader: Any = None
+    raw: httpx2.AsyncClient | None = None
+    resolve_task: asyncio.Task[Any] | None = None
+    calls_task: asyncio.Task[Any] | None = None
+    interrupted: signal.Signals | None = None
+    start: str | None = None
+    final: str | None = None
+    stopped = False
+
+    def on_signal(number: signal.Signals) -> None:
+        nonlocal interrupted
+        interrupted = interrupted or number
+        harness.log(kind="signal", signal=number.name)
+        if calls_task is not None and not calls_task.done():
+            if harness.stop_reason is None:
+                harness.stop_reason = f"interrupted ({number.name})"
+                calls_task.cancel()
+        elif resolve_task is not None and not resolve_task.done():
+            resolve_task.cancel()
+
     try:
+        handled = install_stop_handlers(loop, on_signal)
+        tmp = prepare_live_tmp()
+        settings = Settings(config_dir=tmp / "config", state_dir=tmp / "state")
+        token = copy_token_private(token_file, settings.token_path)
+
+        network = inner or httpx2.AsyncHTTPTransport(trust_env=False)
+
+        def brand() -> Any:
+            return connect(
+                settings,
+                transport=CircuitGuardTransport(harness, network),
+                env={},
+                op_reader=refuse_op,
+                timings=timings,
+            )
+
+        server_brand = brand()
+        reader = brand()  # the harness's own reads: the server closes its brand when it stops
+        raw = httpx2.AsyncClient(base_url=BASE, transport=network, trust_env=False, timeout=30)
+        resolve_task = asyncio.create_task(resolve_circuit(reader, harness))
         try:
-            start = await resolve_circuit(reader, harness)
+            start = await resolve_task
+        except asyncio.CancelledError:
+            if interrupted is None:
+                raise
+            echo(f"STOPPED: interrupted ({interrupted.name})")
+            return 2
         except Exception as exc:
             echo(f"NOT STARTED: {exc}")
             return 1
@@ -1076,16 +1253,6 @@ async def run_circuit(
         calls_task = asyncio.create_task(
             _circuit_calls(server_brand, settings, harness, raw, token, calls)
         )
-
-        def on_signal(number: signal.Signals) -> None:
-            harness.log(kind="signal", signal=number.name)
-            if harness.stop_reason is None and not calls_task.done():
-                harness.stop_reason = f"interrupted ({number.name})"
-                calls_task.cancel()
-
-        for number in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(number, on_signal, number)
-            handled.append(number)
         await asyncio.wait({calls_task}, timeout=args.max_minutes * 60)
         if not calls_task.done():
             harness.stop_reason = harness.stop_reason or (
@@ -1096,12 +1263,16 @@ async def run_circuit(
         final = await settle_circuit(reader, harness, sleep, settle, settle_every)
         harness.log(kind="final", start=start, state=final, stopped=stopped)
     finally:
-        for number in handled:
-            loop.remove_signal_handler(number)
-        await raw.aclose()
-        await reader.close()
-        await server_brand.close()
-        shutil.rmtree(tmp, ignore_errors=True)
+        if raw is not None:
+            await raw.aclose()
+        if reader is not None:
+            await reader.close()
+        if server_brand is not None:
+            await server_brand.close()
+        discard_live_tmp(tmp)
+        remove_stop_handlers(loop, handled)
+    if start is None:
+        return 1
     return circuit_ending(args.circuit, start, final, stopped, echo)
 
 

@@ -6,8 +6,10 @@ can send it real signals. Nothing here reaches the network.
 The config gives the calls, extra command-line options, and "slow": a list of
 [switch ID, body, seconds]. Before passing on the first PATCH of that body to that switch,
 the transport prints ``SLOW <switch ID> <body>`` and waits that long, so a test can send a
-signal while the request is in flight. At the end it prints ``FINAL`` with both devices'
-state in the fake cloud, and ``PROBLEMS`` with what the fake recorded.
+signal while the request is in flight. ``hang_gets`` holds every GET, and prints
+``HUNG GET``, so a test can send a signal during start-up. ``circuit`` runs circuit mode.
+At the end it prints ``FINAL`` with both devices' state in the fake cloud, and ``PROBLEMS``
+with what the fake recorded.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ from typing import Any
 import httpx2
 
 from leviton_mcp.leviton.adapter import Timings
-from tests.cloud import FakeCloud, login_response
+from tests.cloud import HOUSE_HUB, FakeCloud, breaker, login_response
 
 HARNESS = Path(__file__).parents[1] / "research" / "tools" / "server_live.py"
 
@@ -41,6 +43,17 @@ def load_harness() -> ModuleType:
     sys.modules["server_live"] = module  # its dataclasses look their module up there
     spec.loader.exec_module(module)
     return module
+
+
+class HangGets(httpx2.AsyncBaseTransport):
+    def __init__(self, inner: httpx2.AsyncBaseTransport) -> None:
+        self.inner = inner
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method == "GET":
+            print("HUNG GET", flush=True)
+            await asyncio.Event().wait()
+        return await self.inner.handle_async_request(request)
 
 
 class Slow(httpx2.AsyncBaseTransport):
@@ -64,17 +77,28 @@ class Slow(httpx2.AsyncBaseTransport):
 def main(config: dict[str, Any]) -> int:
     live = load_harness()
     cloud = FakeCloud(switch_reads=True, repeats_allowed=True)
+    if config.get("circuit"):
+        cloud.breakers[HOUSE_HUB] += [
+            breaker("b30", "Sauna", "LB230-GST", 9, 2, 50, 0, 0, HOUSE_HUB),
+        ]
     work = Path(tempfile.mkdtemp(prefix="harness-child-"))
     token_file = work / "token.json"
     token_file.write_text(json.dumps(login_response(created=datetime.now(UTC).isoformat())))
-    argv = ["--out", str(work / "samples" / "run"), "--room", "Study", "--light", "Study Lamp",
-            "--fan", "Den Fan", "--fan-room", "Den", *config.get("extra", []),
-            json.dumps(config["calls"])]  # fmt: skip
+    if config.get("circuit"):
+        argv = ["--out", str(work / "samples" / "run"), "--circuit", "Sauna",
+                *config.get("extra", []), json.dumps(config["calls"])]  # fmt: skip
+    else:
+        argv = ["--out", str(work / "samples" / "run"), "--room", "Study", "--light", "Study Lamp",
+                "--fan", "Den Fan", "--fan-room", "Den", *config.get("extra", []),
+                json.dumps(config["calls"])]  # fmt: skip
+    inner: httpx2.AsyncBaseTransport = Slow(cloud.transport(), config.get("slow", []))
+    if config.get("hang_gets"):
+        inner = HangGets(inner)
     try:
         status = asyncio.run(
             live.run(
                 live.parse(argv),
-                inner=Slow(cloud.transport(), config.get("slow", [])),
+                inner=inner,
                 token_file=token_file,
                 timings=Timings(request=10.0, retry_pause=0.05),
                 samples_dir=work / "samples",

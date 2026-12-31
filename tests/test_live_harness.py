@@ -6,9 +6,12 @@ its guards hold."""
 import asyncio
 import json
 import os
+import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -408,30 +411,63 @@ CONTINUING = "received: the restore is continuing, and ends with RESTORED or NOT
 FINAL = {"201": {"power": "ON", "brightness": 40}, "202": {"power": "ON", "brightness": 50}}
 
 
-def run_child(slow, signals):
+def leftover_token_dirs(tmpdir: Path) -> list[Path]:
+    return sorted(tmpdir.glob(f"{live.LIVE_TMP_PREFIX}*"))
+
+
+def run_child(slow, signals, *, hang_gets=False, circuit=False, calls=None):
     """Run the harness in its own process; send each (marker, signal) when the marker is
     printed. Returns (exit status, printed lines, error output)."""
-    config = {"calls": TWO_CALLS, "slow": slow}
+    tmpdir = Path(tempfile.mkdtemp(prefix="harness-test-tmp-"))
+    config = {
+        "calls": calls or TWO_CALLS,
+        "slow": slow,
+        "hang_gets": hang_gets,
+        "circuit": circuit,
+    }
+    env = os.environ.copy()
+    env["TMPDIR"] = str(tmpdir)
     child = subprocess.Popen(
         [sys.executable, "-m", "tests.harness_child", json.dumps(config)],
         cwd=REPO,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=env,
     )
     watchdog = threading.Timer(60, child.kill)
     watchdog.start()
     lines, pending = [], list(signals)
+    copies: list[tuple[Path, int, int, int]] = []
     assert child.stdout is not None and child.stderr is not None
     for line in child.stdout:
         lines.append(line.rstrip("\n"))
+        # Record the copy before the signal: cleanup can remove it as soon as the
+        # child handles SIGINT or SIGTERM, and a later line can race that removal.
+        if not copies:
+            for folder in leftover_token_dirs(tmpdir):
+                for path in folder.rglob("token.json"):
+                    try:
+                        copies.append(
+                            (
+                                path,
+                                stat.S_IMODE(path.stat().st_mode),
+                                stat.S_IMODE(path.parent.stat().st_mode),
+                                stat.S_IMODE(folder.stat().st_mode),
+                            )
+                        )
+                    except FileNotFoundError:
+                        continue
         while pending and pending[0][0] in line:
             os.kill(child.pid, pending.pop(0)[1])
     status = child.wait()
     watchdog.cancel()
     errors = child.stderr.read()
+    leftovers = leftover_token_dirs(tmpdir)
+    shutil.rmtree(tmpdir, ignore_errors=True)
     assert pending == [], (lines, errors)
-    return status, lines, errors
+    assert leftovers == [], leftovers
+    return status, lines, errors, copies
 
 
 def check_restored(status, lines, errors, expected_status):
@@ -445,28 +481,29 @@ def check_restored(status, lines, errors, expected_status):
 
 @pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
 def test_a_signal_during_a_call_stops_the_calls_and_restores(number):
-    status, lines, errors = run_child([IN_A_CALL], [("SLOW 202", number)])
+    status, lines, errors, copies = run_child([IN_A_CALL], [("SLOW 202", number)])
     check_restored(status, lines, errors, 2)
     assert f"STOPPED: interrupted ({number.name})" in lines
+    assert copies, "the token copy was never written"
 
 
 @pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
 @pytest.mark.parametrize("during", [IN_LIGHT_RESTORE, IN_FAN_RESTORE])
 def test_a_signal_during_a_restore_does_not_stop_it(number, during):
-    status, lines, errors = run_child([during], [(f"SLOW {during[0]}", number)])
+    status, lines, errors, _copies = run_child([during], [(f"SLOW {during[0]}", number)])
     check_restored(status, lines, errors, 0)
     assert any(f"{number.name} {CONTINUING}" in line for line in lines), lines
 
 
 def test_two_signals_in_a_row_during_a_call():
-    status, lines, errors = run_child(
+    status, lines, errors, _copies = run_child(
         [IN_A_CALL], [("SLOW 202", signal.SIGINT), ("SLOW 202", signal.SIGTERM)]
     )
     check_restored(status, lines, errors, 2)
 
 
 def test_a_signal_during_a_call_then_another_during_the_restore():
-    status, lines, errors = run_child(
+    status, lines, errors, _copies = run_child(
         [IN_A_CALL, IN_LIGHT_RESTORE],
         [("SLOW 202", signal.SIGINT), ("SLOW 201", signal.SIGINT)],
     )
@@ -475,10 +512,78 @@ def test_a_signal_during_a_call_then_another_during_the_restore():
 
 
 def test_two_signals_in_a_row_during_a_restore():
-    status, lines, errors = run_child(
+    status, lines, errors, _copies = run_child(
         [IN_LIGHT_RESTORE], [("SLOW 201", signal.SIGTERM), ("SLOW 201", signal.SIGINT)]
     )
     check_restored(status, lines, errors, 0)
+
+
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_during_startup_removes_the_token_copy(number):
+    status, lines, errors, copies = run_child(
+        [], [("HUNG GET", number)], hang_gets=True, calls=[["list_devices", {}]]
+    )
+    assert status == 2, (lines, errors)
+    assert "Traceback" not in errors, errors
+    assert f"STOPPED: interrupted ({number.name})" in lines
+    assert copies, "the token copy was never written"
+    for _path, file_mode, state_mode, dir_mode in copies:
+        assert file_mode == 0o600
+        assert state_mode == 0o700
+        assert dir_mode == 0o700
+
+
+def test_a_signal_during_circuit_startup_removes_the_token_copy():
+    status, lines, errors, copies = run_child(
+        [],
+        [("HUNG GET", signal.SIGTERM)],
+        hang_gets=True,
+        circuit=True,
+        calls=[["list_panels", {}]],
+    )
+    assert status == 2, (lines, errors)
+    assert "Traceback" not in errors, errors
+    assert "STOPPED: interrupted (SIGTERM)" in lines
+    assert copies, "the token copy was never written"
+
+
+def _dead_pid() -> int:
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    return child.pid
+
+
+def test_startup_removes_a_stale_token_dir_from_a_dead_run(tmp_path):
+    stale = tmp_path / f"{live.LIVE_TMP_PREFIX}stale"
+    stale.mkdir(mode=0o700)
+    (stale / live.LIVE_TMP_PID).write_text(str(_dead_pid()))
+    leftover = stale / "state"
+    leftover.mkdir(mode=0o700)
+    (leftover / "token.json").write_text("{}")
+    live.sweep_stale_live_dirs(tmp_path)
+    assert not stale.exists()
+
+
+def test_startup_leaves_a_live_harness_dir_alone(tmp_path):
+    held = tmp_path / f"{live.LIVE_TMP_PREFIX}held"
+    held.mkdir(mode=0o700)
+    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        (held / live.LIVE_TMP_PID).write_text(str(holder.pid))
+        live.sweep_stale_live_dirs(tmp_path)
+        assert held.exists()
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+async def test_a_normal_run_removes_the_token_copy(cloud, harness, tmp_path, monkeypatch):
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    status, lines = await harness([["list_devices", {}]])
+    assert status == 0 and restored_lines(lines) == ALL_RESTORED
+    assert leftover_token_dirs(scratch) == []
 
 
 @pytest.mark.parametrize("icon", ["dimmer", "table-lamp", "pendant", None])
